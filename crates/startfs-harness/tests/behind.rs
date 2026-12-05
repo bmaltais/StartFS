@@ -102,3 +102,58 @@ fn placement_follows_the_weight_and_not_the_offer() {
     // Half each (100 +- 30), where the offers would have given a quarter and three.
     assert!((70..=130).contains(&held[0]), "{held:?}");
 }
+
+/// The entry batches node 0 sent to node 2 since `from` messages had gone out.
+fn batches_to_node_2(c: &Cluster, from: usize) -> usize {
+    c.network().traffic()[from..]
+        .iter()
+        .filter(|(by, to, raw)| {
+            (*by, *to) == (NodeId(0), NodeId(2))
+                && matches!(Message::decode(raw), Ok(Message::Entries(_)))
+        })
+        .count()
+}
+
+/// More files than one batch of entries carries.
+fn create_many(c: &Cluster) {
+    for i in 0..1000 {
+        c.fs(0).create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
+    }
+}
+
+#[test]
+fn a_member_that_has_not_answered_a_batch_of_entries_is_sent_no_other() {
+    let c = Cluster::with_filesystem(2, 3, "");
+    let sent = c.network().traffic().len();
+    create_many(&c);
+    for _ in 0..10 {
+        c.tick_except(2);
+    }
+    assert_eq!(batches_to_node_2(&c, sent), 1);
+
+    // It answers, and is sent the rest.
+    c.sync();
+    assert_eq!(c.fs(2).readdir(ROOT_INO).unwrap().len(), 1000);
+}
+
+#[test]
+fn a_member_that_is_behind_is_sent_no_entries_until_it_catches_up() {
+    let c = Cluster::with_filesystem(2, 3, "behind_inbox_messages = 4");
+    for _ in 0..4 {
+        stuck_round(&c, 2);
+    }
+    assert!(c.control(0).status().unwrap().members[2].behind.is_some());
+
+    let sent = c.network().traffic().len();
+    create_many(&c);
+    for _ in 0..8 {
+        stuck_round(&c, 2);
+    }
+    assert_eq!(batches_to_node_2(&c, sent), 0);
+
+    for _ in 0..12 {
+        c.advance(Duration::from_secs(10));
+        c.sync();
+    }
+    assert_eq!(c.fs(2).readdir(ROOT_INO).unwrap().len(), 1000);
+}

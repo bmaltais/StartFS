@@ -503,13 +503,14 @@ impl Daemon {
             .sync_applied_logged(!received, APPLIED_SYNC_EVERY.as_nanos() as u64)
             && let Some(s) = self.syncer.lock().unwrap().as_mut()
         {
-            s.answer_applied();
+            busy |= s.answer_applied();
         }
         timer.phase(Phase::Receive);
         busy |= self.keepalive();
         timer.phase(Phase::Gossip);
+        let behind = self.behind.lock().unwrap().clone();
         if let Some(s) = self.syncer.lock().unwrap().as_mut() {
-            busy |= s.poll();
+            busy |= s.poll(&behind);
         }
         timer.phase(Phase::Sync);
         busy |= self

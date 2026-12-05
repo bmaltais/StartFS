@@ -85,7 +85,7 @@ The daemon's own recent rates and timings: traffic per peer path, how long each 
 _Avoid_: Metrics, telemetry, stats (`stats` is the storage figures)
 
 **Behind**:
-Up but backed up: a member whose last tick began 30 s or more ago, or whose inbox holds `behind_inbox_messages` or more. It is gossiped as its `Load`. `status` says how far behind it is, and other members send it nothing new until it catches up, with no change to placement (ADR 0004).
+Up but backed up: a member whose last tick began 30 s or more ago, or whose inbox holds `behind_inbox_messages` or more. It is gossiped as its `Load`. `status` says how far behind it is, and other members send it no new chunks, entries or state until it catches up, with no change to placement (ADR 0004).
 _Avoid_: Slow, lagging, down (down means unseen)
 
 **Weight**:

@@ -397,6 +397,48 @@ fn what_a_node_queues_for_a_peer_that_takes_nothing_is_bounded() {
     assert_eq!(health, Some(count - 1));
 }
 
+/// Held-back streams hold flow-control credit the others need: with far more sent than the
+/// connection's window and the inbox hold together, everything must still arrive, and the
+/// sender, held back meanwhile, counts as heard.
+#[test]
+fn a_full_connection_window_stalls_nothing_for_good_and_the_peer_stays_heard() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (3 << 20, 60u32);
+    let feed = |next: &mut u32| {
+        // As the replicator does, hold back past 32 MiB of chunks for the peer.
+        while *next < count && a.backlog(b_at_a) < 32 << 20 {
+            a.send(b_at_a, raw(CHUNK_PUSH, each, *next));
+            a.send(b_at_a, raw(ENTRIES, 512 << 10, *next));
+            *next += 1;
+        }
+    };
+    let mut next = 0;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        feed(&mut next);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let heard = b.last_heard(a.local()).expect("heard");
+    assert!(heard < Duration::from_secs(1), "last heard {heard:?} ago");
+
+    let (mut chunks, mut entries) = (0, 0);
+    while chunks < count || entries < count {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "stuck at {chunks} chunks and {entries} batches of entries"
+        );
+        feed(&mut next);
+        match recv_within(&b, Duration::from_millis(100)) {
+            Some((_, m)) if m[1] == CHUNK_PUSH => chunks += 1,
+            Some(_) => entries += 1,
+            None => {}
+        }
+    }
+}
+
 // ---- the real whois client, against a stand-in for tailscaled's local API ----
 
 mod local_api {

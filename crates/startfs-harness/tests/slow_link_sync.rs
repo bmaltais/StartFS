@@ -24,7 +24,8 @@ fn entries_in_flight_on_a_slow_link_are_not_sent_again() {
     for i in 0..3000 {
         fs.create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
     }
-    for _ in 0..120 {
+    // One batch's worth of entries per round trip: 12 batches, 24 s and more each.
+    for _ in 0..480 {
         c.advance(Duration::from_secs(1));
         c.tick();
     }

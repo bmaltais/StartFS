@@ -4,6 +4,12 @@
 //! peer lacks (`Entries`). Hellos repeat every [`HELLO_INTERVAL`], so after a
 //! partition heals or a node restarts the peers catch each other up without
 //! any leader or quorum.
+//!
+//! A peer is sent no more than it takes. At most one batch's worth of entries
+//! is outstanding to it, until its hellos cover them. A state chunk has no answer of
+//! its own (only the last one moves the peer's frontier), so the next is sent
+//! once the transport holds less than a chunk for the peer. A peer that says it
+//! is behind is sent neither.
 
 use crate::clock::Clock;
 use crate::fs::{CatchUp, LocalFs};
@@ -12,7 +18,7 @@ use crate::net::{NodeId, Transport};
 use crate::oplog::{Entry, Frontier, StatePin};
 use crate::ops::{Ino, Nanos};
 use crate::protocol::Message;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +55,9 @@ struct Peer {
     /// everything up to that (its own word, not a second-hand one).
     synced: Option<Nanos>,
     last_hello: Option<Nanos>,
+    /// The batches of entries sent and not yet confirmed: where each ends and how many
+    /// entries it carried. Together they carry at most [`BATCH`].
+    unanswered: Vec<(Frontier, usize)>,
     /// Since when the peer has been sent what it had not confirmed, and has not moved on
     /// since; `None` when nothing it lacks is outstanding.
     waiting_since: Option<Nanos>,
@@ -115,12 +124,16 @@ impl Syncer {
     }
 
     /// Answer the peers whose entries waited for the durable commit that just happened.
-    pub fn answer_applied(&mut self) {
-        for to in std::mem::take(&mut self.owed) {
+    /// Returns whether any was waiting: each now sends its next batch.
+    pub fn answer_applied(&mut self) -> bool {
+        let owed = std::mem::take(&mut self.owed);
+        let any = !owed.is_empty();
+        for to in owed {
             if self.peers.contains_key(&to) {
                 self.reply_frontier(to);
             }
         }
+        any
     }
 
     /// Handle a log-exchange message from `from`; ignored unless `from` is a peer.
@@ -156,7 +169,9 @@ impl Syncer {
                 if went_back || peer.lost {
                     peer.transfer = None;
                 }
+                peer.unanswered.retain(|(end, _)| !covers(&f, end));
                 if first || went_back || stalled || peer.lost {
+                    peer.unanswered.clear();
                     // Start again from what the peer holds by its own word.
                     peer.known = Some(f.clone());
                     peer.waiting_since = None;
@@ -345,8 +360,9 @@ impl Syncer {
         true
     }
 
-    /// Send what is due. Returns whether anything happened.
-    pub fn poll(&mut self) -> bool {
+    /// Send what is due. The members in `behind` are sent hellos and nothing else.
+    /// Returns whether anything happened.
+    pub fn poll(&mut self, behind: &HashSet<MemberId>) -> bool {
         let mut busy = false;
         let now = self.clock.now();
         let ids: Vec<NodeId> = self.peers.keys().copied().collect();
@@ -366,14 +382,24 @@ impl Syncer {
                 p.last_hello = Some(now);
                 busy = true;
             }
-            if self.send_state_chunk(id) {
-                busy = true;
+            let peer = &self.peers[&id];
+            if peer.member.is_some_and(|m| behind.contains(&m)) {
                 continue;
             }
-            let Some(known) = self.peers[&id].known.clone() else {
+            if peer.transfer.is_some() {
+                if self.transport.queued(id) < self.chunk_bytes as u64 {
+                    busy |= self.send_state_chunk(id);
+                }
+                continue;
+            }
+            let room = BATCH - peer.unanswered.iter().map(|(_, n)| n).sum::<usize>();
+            if room == 0 {
+                continue;
+            }
+            let Some(known) = peer.known.clone() else {
                 continue;
             };
-            let entries = match self.fs.catch_up(&known, BATCH) {
+            let entries = match self.fs.catch_up(&known, room) {
                 Ok(CatchUp::Entries(entries)) => entries,
                 // What the peer misses was compacted away: send our state instead.
                 Ok(CatchUp::State(pin)) => {
@@ -391,9 +417,12 @@ impl Syncer {
             let p = self.peers.get_mut(&id).expect("known peer");
             p.waiting_since.get_or_insert(now);
             let known = p.known.as_mut().expect("checked above");
+            let mut sent = Frontier::new();
             for e in &entries {
                 known.insert(e.origin, e.seq + 1);
+                sent.insert(e.origin, e.seq + 1);
             }
+            p.unanswered.push((sent, entries.len()));
             self.send(id, &Message::Entries(entries));
             busy = true;
         }
