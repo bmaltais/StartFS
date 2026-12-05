@@ -27,4 +27,5 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 - How the live members hold up under a load you run (busy, receive phase, inbox, longest tick, sends timed out, per member, and whether this node went AT RISK): `scripts/sample-activity.sh HOST... -- COMMAND`.
 - What a build costs the member writing it (its tick, inbox, sends that time out; `LOAD=link` writes like a linker): `scripts/profile-writer.sh`.
 - What a burst of small chunks costs the member receiving it (time to replicate, its tick and receive phase, sends that time out): `scripts/profile-burst.sh`; `SLOW_FSYNC_US=2000` models a disk where a flush is slow (needs `sudo -n strace`).
+- Peak memory of reconcile, the purge, GC and the other passes over a large namespace (1M objects): `scripts/profile-metadata-memory.sh`.
 - Write-path speed (large file, many small files, syscall counts): `scripts/profile-write.sh`; the syscall counts need `strace` and `sudo` (`ptrace_scope` blocks attaching to the daemon).

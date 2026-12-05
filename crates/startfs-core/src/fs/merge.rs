@@ -7,6 +7,8 @@
 use super::*;
 use crate::oplog::{StateChunk, StatePin};
 use redb::ReadableTableMetadata;
+use std::borrow::Cow;
+use std::collections::btree_map::Entry as Slot;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// One recorded state of an object.
@@ -223,6 +225,9 @@ fn conflict_ino(of: Ino, from: Hlc) -> Ino {
 
 const LOST_FOUND: &str = "lost+found";
 
+/// Objects [`Tables::purge_settled`] holds at once.
+const PURGE_BATCH: usize = 1024;
+
 /// Stable inode number of the `lost+found` directory that cycle-breaking adds.
 pub(super) fn lost_found_ino() -> Ino {
     let raw: [u8; 8] = blake3::hash(LOST_FOUND.as_bytes()).as_bytes()[..8]
@@ -252,27 +257,45 @@ impl Tables<'_> {
     /// member holds the whole log. Conflict copies keep their records: a
     /// deleted one is how the tree remembers it was resolved.
     pub(super) fn purge_settled(&mut self, now: Nanos, window: Nanos) -> FsResult<()> {
-        let mut all = Vec::new();
-        for row in self.objects.iter().map_err(db)? {
-            let (k, v) = row.map_err(db)?;
-            all.push((k.value(), dec::<Object>(v.value())?));
-        }
-        for (ino, mut o) in all {
-            if made_up(ino) {
-                continue;
+        // A batch at a time: the table cannot be changed while it is being read, and all
+        // of it does not fit a small machine's memory (see PURGE_BATCH).
+        let mut from = 0;
+        loop {
+            let mut batch = Vec::with_capacity(PURGE_BATCH);
+            for row in self.objects.range(from..).map_err(db)?.take(PURGE_BATCH) {
+                let (k, v) = row.map_err(db)?;
+                batch.push((k.value(), v.value().to_vec()));
             }
-            if o.kind.is_none() || !o.alive() {
-                // A deleted file is found by its last path while its versions are kept.
-                if self.keeps_versions(ino, &o, now, window)? {
-                    continue;
+            let Some(&(last, _)) = batch.last() else {
+                return Ok(());
+            };
+            for (ino, raw) in batch {
+                if !made_up(ino) {
+                    self.purge_object(ino, &raw, now, window)?;
                 }
+            }
+            let Some(next) = last.checked_add(1) else {
+                return Ok(());
+            };
+            from = next;
+        }
+    }
+
+    /// [`Self::purge_settled`] for the object recorded as `raw`.
+    fn purge_object(&mut self, ino: Ino, raw: &[u8], now: Nanos, window: Nanos) -> FsResult<()> {
+        let mut o: Object = dec(raw)?;
+        if o.kind.is_none() || !o.alive() {
+            // A deleted file is found by its last path while its versions are kept.
+            if !self.keeps_versions(ino, &o, now, window)? {
                 self.objects.remove(ino).map_err(db)?;
                 self.forget_versions(ino)?;
-            } else {
-                // Nobody can still be told about a removed name.
-                let keep_dead = !o.names.values().any(Name::alive);
-                o.names.retain(|_, n| keep_dead || n.alive());
-                o.superseded.clear();
+            }
+        } else {
+            // Nobody can still be told about a removed name.
+            let keep_dead = !o.names.values().any(Name::alive);
+            o.names.retain(|_, n| keep_dead || n.alive());
+            o.superseded.clear();
+            if enc(&o) != raw {
                 self.put_object(ino, &o)?;
             }
         }
@@ -429,14 +452,56 @@ impl Tables<'_> {
     }
 }
 
-struct Placed {
+/// What a rebuild needs of one object. There is one for every live object, so it holds no
+/// more than that: an [`Object`]'s registers take several times the memory.
+struct Source {
+    kind: FileKind,
+    /// The newest version.
+    version: Option<Version>,
+    /// The other heads of a file or symlink, shown as conflict copies.
+    losers: Vec<Version>,
+    /// Where to show it (see [`Object::placements`]).
+    places: Vec<(Hlc, Loc)>,
+    /// When its most recently placed name got where it is, and in which directory.
+    home: Option<(Hlc, Ino)>,
+}
+
+impl Source {
+    fn new(kind: FileKind, o: Object) -> Self {
+        let places = o
+            .placements()
+            .into_iter()
+            .map(|(slot, loc)| (slot, loc.clone()))
+            .collect();
+        let home = o.home().map(|(_, l)| (l.0, l.1));
+        let newest = o.winner().map(|v| v.hlc);
+        let mut version = None;
+        let mut losers = Vec::new();
+        for head in o.heads {
+            if Some(head.hlc) == newest {
+                version = Some(head);
+            } else if kind != FileKind::Dir {
+                losers.push(head);
+            }
+        }
+        Source {
+            kind,
+            version,
+            losers,
+            places,
+            home,
+        }
+    }
+}
+
+struct Placed<'a> {
     ino: Ino,
     kind: FileKind,
     parent: Ino,
     name: String,
     /// Which of the object's names this is.
     slot: Hlc,
-    version: Version,
+    version: Cow<'a, Version>,
     /// Set for conflict copies of an older version.
     seed: Option<Hlc>,
     /// For those, the directory and name of the object they were saved from.
@@ -1085,14 +1150,14 @@ impl LocalFs {
     /// Concurrent renames can leave directories pointing at each other, out of
     /// reach of the root. In each such cycle the directory whose location
     /// changed last gives way: it moves, with its subtree, to `lost+found`.
-    fn break_cycles(objects: &BTreeMap<Ino, Object>, placed: &mut Vec<Placed>) {
+    fn break_cycles(sources: &BTreeMap<Ino, Source>, placed: &mut Vec<Placed<'_>>) {
         let dirs: HashMap<Ino, usize> = placed
             .iter()
             .enumerate()
             .filter(|(_, p)| p.kind == FileKind::Dir && !p.conflict)
             .map(|(i, p)| (p.ino, i))
             .collect();
-        let moved_at = |i: usize| objects[&placed[i].ino].home().map(|(_, l)| l.0);
+        let moved_at = |i: usize| sources[&placed[i].ino].home.map(|(at, _)| at);
         // 0 = unvisited, 1 = on the current walk, 2 = done.
         let mut state: HashMap<Ino, u8> = HashMap::new();
         let mut losers: Vec<usize> = Vec::new();
@@ -1156,67 +1221,78 @@ impl LocalFs {
             parent: ROOT_INO,
             name: LOST_FOUND.to_string(),
             slot: Hlc::ZERO,
-            version,
+            version: Cow::Owned(version),
             seed: None,
             base: None,
             conflict: false,
         });
     }
 
-    /// Rebuild the visible tree from the registers.
-    pub(super) fn reconcile(&self, t: &mut Tables<'_>) -> FsResult<()> {
-        let mut objects: BTreeMap<Ino, Object> = BTreeMap::new();
+    /// What a rebuild shows: live objects, and the removed directories
+    /// they sit in. Deleted objects, which can far outnumber the live ones until they are
+    /// purged, are read one at a time and not kept.
+    fn sources(&self, t: &Tables<'_>) -> FsResult<BTreeMap<Ino, Source>> {
+        let mut sources: BTreeMap<Ino, Source> = BTreeMap::new();
+        let mut read = 0u64;
         for row in t.objects.iter().map_err(db)? {
             let (k, v) = row.map_err(db)?;
-            objects.insert(k.value(), dec(v.value())?);
+            let o: Object = dec(v.value())?;
+            read += 1;
+            if let Some(kind) = o.kind
+                && o.alive()
+            {
+                sources.insert(k.value(), Source::new(kind, o));
+            }
         }
-        self.tree_reads
-            .fetch_add(objects.len() as u64, Ordering::Relaxed);
+        self.tree_reads.fetch_add(read, Ordering::Relaxed);
 
-        // Live objects, plus any directory a live object needs to sit in: a
-        // write into a deleted directory recreates the path, for every name.
-        let mut alive: HashSet<Ino> = objects
-            .iter()
-            .filter(|(_, o)| o.kind.is_some() && o.alive())
-            .map(|(ino, _)| *ino)
-            .collect();
-        for start in alive.clone() {
-            for (_, loc) in objects[&start].placements() {
-                let mut parent = loc.1;
+        // A write into a deleted directory recreates the path, for every name.
+        let live: Vec<Ino> = sources.keys().copied().collect();
+        for start in live {
+            let parents: Vec<Ino> = sources[&start].places.iter().map(|(_, l)| l.1).collect();
+            for mut parent in parents {
                 for _ in 0..4096 {
                     if parent == ROOT_INO {
                         break;
                     }
-                    let Some(p) = objects
-                        .get(&parent)
-                        .filter(|p| p.kind == Some(FileKind::Dir))
-                    else {
+                    if let Slot::Vacant(slot) = sources.entry(parent) {
+                        let o = t.object(parent)?;
+                        if o.kind != Some(FileKind::Dir) || o.home().is_none() {
+                            break;
+                        }
+                        slot.insert(Source::new(FileKind::Dir, o));
+                    }
+                    let p = &sources[&parent];
+                    let Some((_, up)) = p.home.filter(|_| p.kind == FileKind::Dir) else {
                         break;
                     };
-                    let Some((_, up)) = p.home() else { break };
-                    alive.insert(parent);
-                    parent = up.1;
+                    parent = up;
                 }
             }
         }
+        Ok(sources)
+    }
+
+    /// Rebuild the visible tree from the registers.
+    pub(super) fn reconcile(&self, t: &mut Tables<'_>) -> FsResult<()> {
+        let sources = self.sources(t)?;
 
         let mut placed: Vec<Placed> = Vec::new();
-        for (ino, o) in &objects {
-            let (Some(kind), Some(v)) = (o.kind, o.winner()) else {
+        for (ino, o) in &sources {
+            let (kind, Some(v)) = (o.kind, &o.version) else {
                 continue;
             };
-            let places = o.placements();
-            if !alive.contains(ino) || places.is_empty() {
+            if o.places.is_empty() {
                 continue;
             }
-            for (slot, (_, parent, name)) in &places {
+            for (slot, (_, parent, name)) in &o.places {
                 placed.push(Placed {
                     ino: *ino,
                     kind,
                     parent: *parent,
                     name: name.clone(),
                     slot: *slot,
-                    version: v.clone(),
+                    version: Cow::Borrowed(v),
                     seed: None,
                     base: None,
                     conflict: false,
@@ -1227,14 +1303,15 @@ impl LocalFs {
             }
             // Versions written concurrently with the winner survive as copies,
             // next to the object's first name.
-            let (_, (_, primary_parent, primary_name)) = places[0];
-            for loser in o.heads.iter().filter(|h| h.hlc != v.hlc) {
+            let (_, (_, primary_parent, primary_name)) = &o.places[0];
+            for loser in &o.losers {
                 let cino = conflict_ino(*ino, loser.hlc);
-                let s = objects.get(&cino);
-                if s.is_some_and(Object::unlinked) {
+                // The copy's own register, read here: a resolved one is a deleted object.
+                let s = t.object(cino)?;
+                if s.unlinked() {
                     continue; // the user resolved it
                 }
-                let (parent, name) = s.and_then(Object::home).map_or(
+                let (parent, name) = s.home().map_or(
                     (*primary_parent, conflict_name(primary_name, loser.hlc)),
                     |(_, l)| (l.1, l.2.clone()),
                 );
@@ -1244,7 +1321,9 @@ impl LocalFs {
                     parent,
                     name,
                     slot: Hlc::ZERO,
-                    version: s.and_then(Object::winner).unwrap_or(loser).clone(),
+                    version: s
+                        .winner()
+                        .map_or(Cow::Borrowed(loser), |v| Cow::Owned(v.clone())),
                     seed: Some(loser.hlc),
                     base: Some((*primary_parent, primary_name.clone())),
                     conflict: true,
@@ -1252,7 +1331,7 @@ impl LocalFs {
             }
         }
 
-        Self::break_cycles(&objects, &mut placed);
+        Self::break_cycles(&sources, &mut placed);
 
         let mut by_parent: HashMap<Ino, Vec<usize>> = HashMap::new();
         for (idx, p) in placed.iter().enumerate() {
@@ -1273,8 +1352,8 @@ impl LocalFs {
         let mut also: HashMap<usize, Vec<(Ino, Hlc)>> = HashMap::new();
         while let Some(dir) = queue.pop_front() {
             let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-            let sources = std::iter::once(dir).chain(merged.get(&dir).cloned().unwrap_or_default());
-            for source in sources {
+            let from = std::iter::once(dir).chain(merged.get(&dir).cloned().unwrap_or_default());
+            for source in from {
                 for &idx in by_parent.get(&source).into_iter().flatten() {
                     groups
                         .entry(placed[idx].name.as_str())
@@ -1380,6 +1459,9 @@ impl LocalFs {
             .iter()
             .filter(|p| !want.inodes.contains_key(&p.ino))
             .count();
+        // Writing needs only `want`.
+        drop(placed);
+        drop(sources);
         want.write(t)?;
         if unreached > 0 {
             t.counters.insert(UNREACHED, unreached as u64).map_err(db)?;
