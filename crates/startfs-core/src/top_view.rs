@@ -11,6 +11,9 @@ use std::time::Duration;
 
 /// Samples kept per history; more than any bar drawn is wide.
 const HISTORY: usize = 240;
+/// The CPU figure is an average over this long: the 10 s `status` call would otherwise
+/// show as a spike in whichever second it landed in.
+const CPU_WINDOW: Duration = Duration::from_secs(10);
 
 /// A daemon silent for this long, or three intervals if that is longer, is called slow.
 const SLOW_AFTER: Duration = Duration::from_secs(3);
@@ -26,8 +29,8 @@ pub struct Top {
     /// When `activity` last answered or failed, and when `status` last answered.
     heard_at: Duration,
     status_at: Duration,
-    /// The daemon's CPU seconds at the last answer, and its share of a core since the one before.
-    cpu_at: Option<(Duration, f64)>,
+    /// The daemon's CPU seconds at recent answers, and its share of a core across them.
+    cpu_at: VecDeque<(Duration, f64)>,
     cpu_percent: Option<f64>,
     busy: VecDeque<f64>,
     queue: VecDeque<f64>,
@@ -45,7 +48,7 @@ impl Top {
             status_error: None,
             heard_at: Duration::ZERO,
             status_at: Duration::ZERO,
-            cpu_at: None,
+            cpu_at: VecDeque::new(),
             cpu_percent: None,
             busy: VecDeque::new(),
             queue: VecDeque::new(),
@@ -59,21 +62,28 @@ impl Top {
             Ok(report) => report,
             Err(why) => {
                 self.activity_error = Some(why);
-                self.cpu_at = None;
+                self.cpu_at.clear();
                 self.cpu_percent = None;
                 return;
             }
         };
         self.activity_error = None;
         let cpu = report.resources.cpu_secs;
-        self.cpu_percent = match (self.cpu_at, cpu) {
-            // Less than before means the daemon restarted.
-            (Some((at, before)), Some(cpu)) if now > at && cpu >= before => {
-                Some((cpu - before) / (now - at).as_secs_f64() * 100.0)
+        // A count that went down is a restarted daemon: start over.
+        if cpu.is_none_or(|c| self.cpu_at.back().is_some_and(|(_, last)| c < *last)) {
+            self.cpu_at.clear();
+        }
+        self.cpu_at.extend(cpu.map(|c| (now, c)));
+        // Keep one sample at least CPU_WINDOW old, so the figure spans that long.
+        while self.cpu_at.len() > 2 && now.saturating_sub(self.cpu_at[1].0) >= CPU_WINDOW {
+            self.cpu_at.pop_front();
+        }
+        self.cpu_percent = match (self.cpu_at.front(), self.cpu_at.back()) {
+            (Some((from, before)), Some((to, after))) if to > from => {
+                Some((after - before) / (*to - *from).as_secs_f64() * 100.0)
             }
             _ => None,
         };
-        self.cpu_at = cpu.map(|c| (now, c));
         let push = |history: &mut VecDeque<f64>, value| {
             history.push_back(value);
             if history.len() > HISTORY {
@@ -394,6 +404,18 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(text.lines().all(|l| l.chars().count() <= 80), "{text}");
+    }
+
+    #[test]
+    fn a_costly_second_is_averaged_over_the_cpu_window() {
+        let mut top = Top::new(SECOND);
+        for second in 0..=20 {
+            // Idle but for 0.45 s of work in the last second.
+            let cpu = if second == 20 { 10.45 } else { 10.0 };
+            top.activity(SECOND * second, Ok(report(1, 0, cpu)));
+        }
+        let text = top.render(SECOND * 20, 24, 80);
+        assert!(text.contains("CPU 4.5%"), "{text}");
     }
 
     #[test]
