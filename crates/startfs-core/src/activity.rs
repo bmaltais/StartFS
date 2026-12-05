@@ -484,6 +484,10 @@ impl Transport for CountingTransport {
         self.inner.backlog(to)
     }
 
+    fn queued(&self, to: NodeId) -> u64 {
+        self.inner.queued(to)
+    }
+
     fn set_notice(&self, notice: Option<Vec<u8>>) {
         self.inner.set_notice(notice);
     }

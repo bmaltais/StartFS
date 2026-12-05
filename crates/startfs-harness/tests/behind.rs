@@ -5,6 +5,7 @@
 use startfs_core::net::NodeId;
 use startfs_core::ops::*;
 use startfs_core::protocol::Message;
+use startfs_core::sync::{WINDOW_BATCHES, WINDOW_BYTES};
 use startfs_harness::{Cluster, noise};
 use std::time::Duration;
 
@@ -101,4 +102,88 @@ fn placement_follows_the_weight_and_not_the_offer() {
     assert_eq!(held.iter().sum::<u64>(), 200, "{held:?}");
     // Half each (100 +- 30), where the offers would have given a quarter and three.
     assert!((70..=130).contains(&held[0]), "{held:?}");
+}
+
+/// The lengths of the entry batches node 0 sent to node 2 since `from` messages had gone out.
+fn batches_to_node_2(c: &Cluster, from: usize) -> Vec<usize> {
+    c.network().traffic()[from..]
+        .iter()
+        .filter(|(by, to, raw)| {
+            (*by, *to) == (NodeId(0), NodeId(2))
+                && matches!(Message::decode(raw), Ok(Message::Entries(_)))
+        })
+        .map(|(_, _, raw)| raw.len())
+        .collect()
+}
+
+/// More files than one batch of entries carries.
+fn create_many(c: &Cluster) {
+    for i in 0..1000 {
+        c.fs(0).create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
+    }
+}
+
+#[test]
+fn a_member_that_confirms_nothing_is_sent_no_more_entry_bytes_than_the_window() {
+    let c = Cluster::with_filesystem(2, 3, "");
+    let sent = c.network().traffic().len();
+    let f = c.fs(0).create(ROOT_INO, "f", 0o644).unwrap();
+    // Entries of 4 KiB and more, twice the window of them.
+    let writes = 2 * WINDOW_BYTES / 4096;
+    for i in 0..writes {
+        c.fs(0)
+            .setxattr(f.ino, "user.x", &noise(4096, i as u64 + 1))
+            .unwrap();
+    }
+    for _ in 0..20 {
+        c.tick_except(2);
+    }
+    let bytes: usize = batches_to_node_2(&c, sent).iter().sum();
+    assert!(
+        (WINDOW_BYTES / 2..=WINDOW_BYTES).contains(&bytes),
+        "{bytes} bytes of entries sent"
+    );
+
+    // It answers, and is sent the rest.
+    c.sync();
+    let last = noise(4096, writes as u64);
+    assert_eq!(c.fs(2).getxattr(f.ino, "user.x").unwrap(), last);
+}
+
+#[test]
+fn a_member_that_confirms_nothing_is_sent_no_more_batches_than_the_window() {
+    let c = Cluster::with_filesystem(2, 3, "");
+    let sent = c.network().traffic().len();
+    // Writes that trickle in, each sent on its own.
+    for i in 0..WINDOW_BATCHES + 50 {
+        c.fs(0).create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
+        c.tick_except(2);
+    }
+    assert_eq!(batches_to_node_2(&c, sent).len(), WINDOW_BATCHES);
+
+    c.sync();
+    let files = c.fs(2).readdir(ROOT_INO).unwrap().len();
+    assert_eq!(files, WINDOW_BATCHES + 50);
+}
+
+#[test]
+fn a_member_that_is_behind_is_sent_no_entries_until_it_catches_up() {
+    let c = Cluster::with_filesystem(2, 3, "behind_inbox_messages = 4");
+    for _ in 0..4 {
+        stuck_round(&c, 2);
+    }
+    assert!(c.control(0).status().unwrap().members[2].behind.is_some());
+
+    let sent = c.network().traffic().len();
+    create_many(&c);
+    for _ in 0..8 {
+        stuck_round(&c, 2);
+    }
+    assert!(batches_to_node_2(&c, sent).is_empty());
+
+    for _ in 0..12 {
+        c.advance(Duration::from_secs(10));
+        c.sync();
+    }
+    assert_eq!(c.fs(2).readdir(ROOT_INO).unwrap().len(), 1000);
 }

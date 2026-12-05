@@ -6,7 +6,10 @@
 )]
 
 use startfs::identity::{PeerIdentity, StaticWhois};
-use startfs::quic::QuicTransport;
+use startfs::quic::{
+    INBOX_PEER_BULK_BYTES, INBOX_PEER_BYTES, INBOX_PEER_MESSAGES, OUTBOX_BULK_BYTES, OUTBOX_BYTES,
+    OUTBOX_MESSAGES, QuicTransport,
+};
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::protocol::{Message, PROTOCOL_VERSION, UpgradeNotice};
 use std::net::{IpAddr, SocketAddr};
@@ -222,48 +225,287 @@ fn a_bulk_chunk_transfer_does_not_stall_metadata() {
     assert!(second == bulk);
 }
 
-#[test]
-fn a_receiver_that_falls_behind_holds_a_bounded_inbox_and_still_hears_metadata() {
-    use startfs::quic::INBOX_BULK_LIMIT;
-    use startfs_core::protocol::Message;
+/// An encoded message of the variant `kind` (see `Message::category`) with `len` bytes, the
+/// `n`th one: the transport reads no more of a message than that.
+fn raw(kind: u8, len: usize, n: u32) -> Vec<u8> {
+    let mut msg = vec![PROTOCOL_VERSION, kind];
+    msg.extend(n.to_be_bytes());
+    msg.resize(len.max(msg.len()), 0xAB);
+    msg
+}
+
+fn number(msg: &[u8]) -> u32 {
+    u32::from_be_bytes(msg[2..6].try_into().unwrap())
+}
+
+const ENTRIES: u8 = 1;
+const CHUNK_PUSH: u8 = 8;
+const CHUNK_ACK: u8 = 9;
+
+/// Send `count` messages of one kind to a node that takes none off its inbox, check what it
+/// holds, then take them all.
+fn flood_then_drain(kind: u8, len: usize, count: u32) -> (u64, u64, Vec<u32>) {
     let whois = tailnet();
     let a = node(1, &whois, &[]);
     let b = node(2, &whois, &[]);
     let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
-    let small = Message::Members(vec![]).encode();
-    a.send(b_at_a, small.clone());
-    recv_within(&b, Duration::from_secs(5)).expect("connected");
+    for n in 0..count {
+        a.send(b_at_a, raw(kind, len, n));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let held = b.inbox().unwrap();
+    let mut got = Vec::new();
+    while got.len() < count as usize {
+        let (_, msg) = recv_within(&b, Duration::from_secs(10)).expect("held back, not dropped");
+        got.push(number(&msg));
+    }
+    (held.messages, held.bytes, got)
+}
 
-    // Twice the limit in chunk messages, none of which `b` takes off its inbox yet.
-    let each = 16 << 20;
-    let count = 2 * INBOX_BULK_LIMIT as usize / each;
-    for i in 0..count {
-        a.send(
-            b_at_a,
-            Message::ChunkPush([i as u8; 32], Some(vec![0xAB; each])).encode(),
-        );
+#[test]
+fn metadata_a_slow_receiver_has_not_taken_is_bounded_in_bytes() {
+    let each = 256 << 10;
+    let (_, bytes, got) = flood_then_drain(ENTRIES, each, 48);
+    assert!(
+        bytes <= (INBOX_PEER_BYTES + each) as u64,
+        "{bytes} bytes held"
+    );
+    assert_eq!(got, (0..48).collect::<Vec<_>>(), "all arrive, in order");
+}
+
+#[test]
+fn messages_a_slow_receiver_has_not_taken_are_bounded_in_count() {
+    let count = INBOX_PEER_MESSAGES as u32 + 2000;
+    let (messages, _, got) = flood_then_drain(CHUNK_ACK, 40, count);
+    assert!(messages <= INBOX_PEER_MESSAGES as u64, "{messages} held");
+    assert_eq!(got.len(), count as usize);
+}
+
+#[test]
+fn chunks_a_slow_receiver_has_not_taken_are_bounded_and_metadata_still_gets_in() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (1 << 20, 48);
+    for n in 0..count {
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
     }
     std::thread::sleep(Duration::from_secs(3));
     let held = b.inbox().unwrap().bytes;
+    // The streams that found room at the same moment may overshoot it.
     assert!(
-        held <= INBOX_BULK_LIMIT + each as u64 + 1024,
-        "{held} bytes in the inbox"
+        held <= 2 * INBOX_PEER_BULK_BYTES as u64,
+        "{held} bytes held"
     );
 
-    // Metadata is not held up behind the chunks.
-    a.send(b_at_a, small.clone());
-    let mut chunks = 0;
-    let mut saw_small = false;
+    // Metadata is not held up behind the chunks, and is taken in turn with them.
+    a.send(b_at_a, raw(CHUNK_ACK, 40, 0));
+    std::thread::sleep(Duration::from_millis(500));
+    let first_two: Vec<u8> = (0..2)
+        .map(|_| recv_within(&b, Duration::from_secs(5)).expect("held").1[1])
+        .collect();
+    assert!(first_two.contains(&CHUNK_ACK), "{first_two:?}");
+    let mut chunks = first_two.iter().filter(|k| **k == CHUNK_PUSH).count();
+    while chunks < count as usize {
+        recv_within(&b, Duration::from_secs(10)).expect("chunks were dropped, not slowed");
+        chunks += 1;
+    }
+}
+
+#[test]
+fn a_peer_that_floods_does_not_keep_another_out_of_the_inbox() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let c = node(3, &whois, &[]);
+    let b_addr = b.local_addr().to_string();
+    let b_at_a = a.resolve(&b_addr).unwrap();
+    let b_at_c = c.resolve(&b_addr).unwrap();
+    for n in 0..INBOX_PEER_MESSAGES as u32 + 2000 {
+        a.send(b_at_a, raw(CHUNK_ACK, 40, n));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(b_at_c, raw(CHUNK_ACK, 40, 7));
+    std::thread::sleep(Duration::from_secs(1));
+
+    let soon = (0..3).any(|_| b.recv().is_some_and(|(from, _)| from == c.local()));
+    assert!(soon, "the quiet peer waited behind the flooding one");
+}
+
+const STATE_CHUNK: u8 = 2;
+const HEALTH: u8 = 11;
+
+#[test]
+fn only_the_newest_gossip_of_a_kind_waits_for_a_slow_receiver() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    a.send(b_at_a, raw(CHUNK_ACK, 40, 0));
+    for n in 0..500 {
+        a.send(b_at_a, raw(HEALTH, 4096, n));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(b.inbox().unwrap().messages, 2);
+    let got: Vec<(u8, u32)> = std::iter::from_fn(|| b.recv())
+        .map(|(_, m)| (m[1], number(&m)))
+        .collect();
+    assert_eq!(got, [(CHUNK_ACK, 0), (HEALTH, 499)]);
+}
+
+#[test]
+fn what_a_node_queues_for_a_peer_that_takes_nothing_is_bounded() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (1 << 20, 100);
+    for n in 0..count {
+        a.send(b_at_a, raw(STATE_CHUNK, each, n));
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
+        a.send(b_at_a, raw(HEALTH, 4096, n));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+
+    let queued = a.queued(b_at_a);
+    // The one gossip message of its kind is kept whatever else is queued.
+    assert!(
+        queued <= (OUTBOX_BYTES + 4096) as u64,
+        "{queued} bytes queued"
+    );
+    let chunks = a.backlog(b_at_a);
+    assert!(
+        chunks <= OUTBOX_BULK_BYTES as u64,
+        "{chunks} chunk bytes queued"
+    );
+    assert!(a.losses(b_at_a) > 0, "what was dropped is reported as lost");
+
+    // Once it takes them, what was kept arrives in order, the newest gossip among it.
+    let mut states = Vec::new();
+    let mut health = None;
+    while let Some((_, m)) = recv_within(&b, Duration::from_secs(3)) {
+        match m[1] {
+            STATE_CHUNK => states.push(number(&m)),
+            HEALTH => health = Some(number(&m)),
+            _ => {}
+        }
+    }
+    assert!(states.is_sorted() && !states.is_empty(), "{states:?}");
+    assert_eq!(health, Some(count - 1));
+}
+
+#[test]
+fn only_dropped_entries_and_state_are_reported_as_lost() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    // Nothing answers there: while the connection is being tried, all that is sent waits.
+    let silent = std::net::UdpSocket::bind(SocketAddr::new(ip(2), 0)).unwrap();
+    let peer = a
+        .resolve(&silent.local_addr().unwrap().to_string())
+        .unwrap();
+    for n in 0..OUTBOX_MESSAGES as u32 + 100 {
+        a.send(peer, raw(CHUNK_ACK, 40, n));
+    }
+    for n in 0..(OUTBOX_BULK_BYTES >> 20) as u32 + 8 {
+        a.send(peer, raw(CHUNK_PUSH, 1 << 20, n));
+    }
+    // The syncer takes a loss to mean a state transfer starts over, and nothing it sent
+    // was among those.
+    assert_eq!(a.losses(peer), 0);
+
+    a.send(peer, raw(ENTRIES, 40, 0));
+    a.send(peer, raw(STATE_CHUNK, 40, 0));
+    assert_eq!(a.losses(peer), 2);
+}
+
+/// A link from `a` to `b` that passes what `a` sends at `rate` bytes a second: the address
+/// at which `a` reaches `b` over it. `b` sees `a` at that address.
+fn slow_link(a: SocketAddr, b: SocketAddr, rate: usize) -> SocketAddr {
+    let relay = std::net::UdpSocket::bind(SocketAddr::new(ip(3), 0)).unwrap();
+    let at = relay.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut datagram = [0u8; 1 << 16];
+        let mut free = Instant::now();
+        while let Ok((len, from)) = relay.recv_from(&mut datagram) {
+            if from == a {
+                std::thread::sleep(free.saturating_duration_since(Instant::now()));
+                free = free.max(Instant::now()) + Duration::from_secs(len as u64) / rate as u32;
+            }
+            let _ = relay.send_to(&datagram[..len], if from == a { b } else { a });
+        }
+    });
+    at
+}
+
+/// Chunks that all arrive a little at a time take longer than the wait after which a stalled
+/// lane admits one more; they are moving, so none is admitted past the bound.
+#[test]
+fn chunks_arriving_slowly_are_bounded_like_any_other() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let link = slow_link(a.local_addr(), b.local_addr(), 8 << 20);
+    let b_at_a = a.resolve(&link.to_string()).unwrap();
+    let (each, count) = (2 << 20, 16u32);
+    for n in 0..count {
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
+    }
     let start = Instant::now();
-    while chunks < count && start.elapsed() < Duration::from_secs(60) {
-        match recv_within(&b, Duration::from_secs(5)) {
-            Some((_, m)) if m == small => saw_small = true,
-            Some(_) => chunks += 1,
+    while b.inbox().unwrap().bytes < INBOX_PEER_BULK_BYTES as u64 {
+        assert!(start.elapsed() < Duration::from_secs(30), "stuck");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let held = b.inbox().unwrap().bytes;
+    assert!(held <= INBOX_PEER_BULK_BYTES as u64, "{held} bytes held");
+    for _ in 0..count {
+        recv_within(&b, Duration::from_secs(10)).expect("held back, not dropped");
+    }
+}
+
+/// Held-back streams hold flow-control credit the others need: with far more sent than the
+/// connection's window and the inbox hold together, everything must still arrive, and the
+/// sender, held back meanwhile, counts as heard.
+#[test]
+fn a_full_connection_window_stalls_nothing_for_good_and_the_peer_stays_heard() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (3 << 20, 60u32);
+    let feed = |next: &mut u32| {
+        // As the replicator does, hold back past 32 MiB of chunks for the peer.
+        while *next < count && a.backlog(b_at_a) < 32 << 20 {
+            a.send(b_at_a, raw(CHUNK_PUSH, each, *next));
+            a.send(b_at_a, raw(ENTRIES, 512 << 10, *next));
+            *next += 1;
+        }
+    };
+    let mut next = 0;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        feed(&mut next);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let heard = b.last_heard(a.local()).expect("heard");
+    assert!(heard < Duration::from_secs(1), "last heard {heard:?} ago");
+
+    let (mut chunks, mut entries) = (0, 0);
+    while chunks < count || entries < count {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "stuck at {chunks} chunks and {entries} batches of entries"
+        );
+        feed(&mut next);
+        match recv_within(&b, Duration::from_millis(100)) {
+            Some((_, m)) if m[1] == CHUNK_PUSH => chunks += 1,
+            Some(_) => entries += 1,
             None => {}
         }
     }
-    assert!(saw_small, "metadata never arrived");
-    assert_eq!(chunks, count, "chunks were dropped, not slowed");
 }
 
 // ---- the real whois client, against a stand-in for tailscaled's local API ----

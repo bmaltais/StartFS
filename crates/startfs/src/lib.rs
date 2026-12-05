@@ -7,6 +7,7 @@ pub mod identity;
 pub mod installer;
 pub mod mount;
 pub mod node;
+mod queue;
 pub mod quic;
 
 pub use error::Error;

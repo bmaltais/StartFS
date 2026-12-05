@@ -130,6 +130,11 @@ impl SimNetwork {
         s.delays.insert((b, a), delay);
     }
 
+    /// Delay the traffic from `from` to `to`, and none the other way.
+    pub fn set_delay_to(&self, from: NodeId, to: NodeId, delay: Duration) {
+        self.state.lock().unwrap().delays.insert((from, to), delay);
+    }
+
     /// Every message sent so far over a working link, as `(from, to, bytes)`,
     /// oldest first.
     pub fn traffic(&self) -> Vec<(NodeId, NodeId, Vec<u8>)> {
@@ -252,6 +257,17 @@ impl Transport for SimTransport {
 
     fn resolve(&self, addr: &str) -> Option<NodeId> {
         self.net.state.lock().unwrap().addrs.get(addr).copied()
+    }
+
+    // What the peer has not yet taken off the network stands for what a real transport
+    // still holds for a peer that is not reading.
+    fn queued(&self, to: NodeId) -> u64 {
+        let s = self.net.state.lock().unwrap();
+        s.in_flight
+            .iter()
+            .filter(|m| m.from == self.node && m.to == to && !Message::is_bulk(&m.msg))
+            .map(|m| m.msg.len() as u64)
+            .sum()
     }
 
     fn backlog(&self, to: NodeId) -> u64 {

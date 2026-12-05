@@ -89,6 +89,9 @@ pub struct View<'a> {
     /// Members that are up but behind: sent nothing new until they catch up.
     /// Unlike `full`, this is not part of the epoch, so it never starts a re-check.
     pub behind: &'a HashSet<MemberId>,
+    /// When this node last handled everything that had arrived. An answer that came in
+    /// after that is still waiting, so an ask is not taken for unanswered on its age alone.
+    pub caught_up: Nanos,
     /// When each member was last heard from (anything it sent): a member heard since it was
     /// first asked is not silent.
     pub heard: &'a HashMap<MemberId, Nanos>,
@@ -697,20 +700,32 @@ impl Replicator {
             // the steward; everyone else asks again only after a retry delay.
             let retry = retry_delay(&st.silent, view, *t);
             let steward = steward_for(view, *t, steward, held_here, staged, id, &track.holders);
+            // Past the retry delay the ask is repeated, but while this node is behind with
+            // what arrived the answer may be among it: then only after the longest delay.
+            let overdue = |at: Nanos| {
+                let waited = view.now.saturating_sub(at);
+                waited >= retry
+                    && (view.caught_up >= at.saturating_add(retry)
+                        || waited >= MAX_RETRY.as_nanos() as u64)
+            };
             let due = (steward && track.answered.contains(t))
-                || track
-                    .sent
-                    .get(t)
-                    .is_none_or(|at| view.now.saturating_sub(*at) >= retry);
+                || track.sent.get(t).is_none_or(|at| overdue(*at));
             let Some(to) = view.endpoint(*t) else {
                 blocked = true;
                 continue;
             };
-            if view.behind.contains(t) {
+            // A member that is down is asked nothing either: no answer would come, and its
+            // return is a new epoch, which asks it afresh.
+            if view.behind.contains(t) || view.down.contains(t) {
                 blocked = true;
                 continue;
             }
             if !due {
+                let late = track
+                    .sent
+                    .get(t)
+                    .is_some_and(|at| view.now.saturating_sub(*at) >= retry);
+                blocked |= late;
                 continue;
             }
             if st.asks.get(t).copied().unwrap_or(0) >= ASKS_IN_FLIGHT && !track.sent.contains_key(t)
@@ -718,11 +733,8 @@ impl Replicator {
                 blocked = true;
                 continue;
             }
-            let timed_out = !track.answered.contains(t)
-                && track
-                    .sent
-                    .get(t)
-                    .is_some_and(|at| view.now.saturating_sub(*at) >= retry);
+            let timed_out =
+                !track.answered.contains(t) && track.sent.get(t).is_some_and(|at| overdue(*at));
             let mut data = None;
             // The bytes of an earlier push may still be queued at the peer: a resend then only
             // adds to the queue of the member that is behind.
@@ -767,8 +779,18 @@ impl Replicator {
             st.silent.entry(*t).or_insert(view.now);
             busy = true;
         }
+        // Waiting on members that are down and on nobody else, nothing can happen however often
+        // the chunk is looked at. Whatever changes that (one comes back, is taken for asleep or
+        // is given up for lost, an answer, another number of copies) makes it due again. Looking
+        // meanwhile cost a read of all metadata each tick the tree had changed.
+        let mut waits_on = (targets.iter())
+            .filter(|t| !(**t == view.me && held) && !track.holders.contains(*t))
+            .peekable();
+        let parked = waits_on.peek().is_some() && waits_on.all(|t| view.down.contains(t));
         // Everything asked is in flight: sleep until the first retry is due (an answer wakes it).
-        if blocked {
+        if parked {
+            track.wake = Nanos::MAX;
+        } else if blocked {
             track.wake = view.now.saturating_add(BLOCKED_WAIT.as_nanos() as u64);
         } else {
             track.wake = targets

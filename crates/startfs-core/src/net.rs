@@ -63,9 +63,16 @@ pub trait Transport: Send + Sync {
     fn backlog(&self, _to: NodeId) -> u64 {
         0
     }
-    /// How many times messages to `to` were dropped or may have been lost (a connection
-    /// that broke or a peer that restarted with messages on the way); it only grows. A
-    /// sender that assumed delivery sends again what the peer has not confirmed.
+    /// Bytes of metadata and gossip sent to `to` that the transport has not yet written to
+    /// the connection. A peer that takes them slowly, or not at all, keeps this up, and the
+    /// syncer holds its next state chunk back meanwhile.
+    fn queued(&self, _to: NodeId) -> u64 {
+        0
+    }
+    /// How many times log entries or state for `to` were dropped, or messages to it may
+    /// have been lost (a connection that broke or a peer that restarted with messages on
+    /// the way); it only grows. A sender that assumed delivery sends again what the peer
+    /// has not confirmed.
     fn losses(&self, _to: NodeId) -> u64 {
         0
     }

@@ -306,8 +306,9 @@ holding 840 MiB of free pages with 24 MiB in use (`gdb` `malloc_stats()`: 363 MB
   (`Transport::backlog`); without it the memory only moved to the senders (peak 191 to 410 MiB).
 
 Tests: `a_slow_link_holds_no_more_chunk_bytes_than_the_backlog_limit` (harness; 69 MB queued to one
-peer without the limit) and `a_receiver_that_falls_behind_holds_a_bounded_inbox_and_still_hears_metadata`
-(real QUIC over loopback).
+peer without the limit) and, over real QUIC on loopback, the bounded-inbox tests in
+`crates/startfs/tests/quic.rs`. The 64 MiB chunk limit measured here has since become a bound on
+every kind of message (DESIGN.md); these figures were not rerun with it.
 
 ## 9. The metadata database's cache size (#67)
 

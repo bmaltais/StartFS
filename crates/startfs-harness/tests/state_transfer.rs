@@ -200,3 +200,23 @@ fn a_node_behind_a_compaction_receives_the_names_of_linked_files() {
         assert_eq!((x.ino, x.nlink), (y.ino, 2), "node {i}");
     }
 }
+
+#[test]
+fn a_state_transfer_waits_for_a_member_that_takes_nothing() {
+    let c = island_behind_a_compaction();
+    c.network().heal();
+    // The island says what it holds once, then stops taking anything.
+    c.advance(Duration::from_secs(10));
+    c.tick_one(2);
+    for _ in 0..40 {
+        c.tick_except(2);
+    }
+    let chunks = sent_to_island(&c)
+        .iter()
+        .filter(|(from, _, m)| *from == NodeId(0) && matches!(m, Message::StateChunk(_)))
+        .count();
+    assert!((1..=2).contains(&chunks), "{chunks} chunks sent");
+
+    settle(&c);
+    assert_converged(&c);
+}
