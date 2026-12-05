@@ -6,7 +6,7 @@
 )]
 
 use startfs::identity::{PeerIdentity, StaticWhois};
-use startfs::quic::QuicTransport;
+use startfs::quic::{INBOX_PEER_BULK_BYTES, INBOX_PEER_BYTES, INBOX_PEER_MESSAGES, QuicTransport};
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::protocol::{Message, PROTOCOL_VERSION, UpgradeNotice};
 use std::net::{IpAddr, SocketAddr};
@@ -222,48 +222,112 @@ fn a_bulk_chunk_transfer_does_not_stall_metadata() {
     assert!(second == bulk);
 }
 
-#[test]
-fn a_receiver_that_falls_behind_holds_a_bounded_inbox_and_still_hears_metadata() {
-    use startfs::quic::INBOX_BULK_LIMIT;
-    use startfs_core::protocol::Message;
+/// An encoded message of the variant `kind` (see `Message::category`) with `len` bytes, the
+/// `n`th one: the transport reads no more of a message than that.
+fn raw(kind: u8, len: usize, n: u32) -> Vec<u8> {
+    let mut msg = vec![PROTOCOL_VERSION, kind];
+    msg.extend(n.to_be_bytes());
+    msg.resize(len.max(msg.len()), 0xAB);
+    msg
+}
+
+fn number(msg: &[u8]) -> u32 {
+    u32::from_be_bytes(msg[2..6].try_into().unwrap())
+}
+
+const ENTRIES: u8 = 1;
+const CHUNK_PUSH: u8 = 8;
+const CHUNK_ACK: u8 = 9;
+
+/// Send `count` messages of one kind to a node that takes none off its inbox, check what it
+/// holds, then take them all.
+fn flood_then_drain(kind: u8, len: usize, count: u32) -> (u64, u64, Vec<u32>) {
     let whois = tailnet();
     let a = node(1, &whois, &[]);
     let b = node(2, &whois, &[]);
     let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
-    let small = Message::Members(vec![]).encode();
-    a.send(b_at_a, small.clone());
-    recv_within(&b, Duration::from_secs(5)).expect("connected");
+    for n in 0..count {
+        a.send(b_at_a, raw(kind, len, n));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let held = b.inbox().unwrap();
+    let mut got = Vec::new();
+    while got.len() < count as usize {
+        let (_, msg) = recv_within(&b, Duration::from_secs(10)).expect("held back, not dropped");
+        got.push(number(&msg));
+    }
+    (held.messages, held.bytes, got)
+}
 
-    // Twice the limit in chunk messages, none of which `b` takes off its inbox yet.
-    let each = 16 << 20;
-    let count = 2 * INBOX_BULK_LIMIT as usize / each;
-    for i in 0..count {
-        a.send(
-            b_at_a,
-            Message::ChunkPush([i as u8; 32], Some(vec![0xAB; each])).encode(),
-        );
+#[test]
+fn metadata_a_slow_receiver_has_not_taken_is_bounded_in_bytes() {
+    let each = 256 << 10;
+    let (_, bytes, got) = flood_then_drain(ENTRIES, each, 48);
+    assert!(
+        bytes <= (INBOX_PEER_BYTES + each) as u64,
+        "{bytes} bytes held"
+    );
+    assert_eq!(got, (0..48).collect::<Vec<_>>(), "all arrive, in order");
+}
+
+#[test]
+fn messages_a_slow_receiver_has_not_taken_are_bounded_in_count() {
+    let count = INBOX_PEER_MESSAGES as u32 + 2000;
+    let (messages, _, got) = flood_then_drain(CHUNK_ACK, 40, count);
+    assert!(messages <= INBOX_PEER_MESSAGES as u64, "{messages} held");
+    assert_eq!(got.len(), count as usize);
+}
+
+#[test]
+fn chunks_a_slow_receiver_has_not_taken_are_bounded_and_metadata_still_gets_in() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (1 << 20, 48);
+    for n in 0..count {
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
     }
     std::thread::sleep(Duration::from_secs(3));
     let held = b.inbox().unwrap().bytes;
+    // The streams that found room at the same moment may overshoot it.
     assert!(
-        held <= INBOX_BULK_LIMIT + each as u64 + 1024,
-        "{held} bytes in the inbox"
+        held <= 2 * INBOX_PEER_BULK_BYTES as u64,
+        "{held} bytes held"
     );
 
-    // Metadata is not held up behind the chunks.
-    a.send(b_at_a, small.clone());
-    let mut chunks = 0;
-    let mut saw_small = false;
-    let start = Instant::now();
-    while chunks < count && start.elapsed() < Duration::from_secs(60) {
-        match recv_within(&b, Duration::from_secs(5)) {
-            Some((_, m)) if m == small => saw_small = true,
-            Some(_) => chunks += 1,
-            None => {}
-        }
+    // Metadata is not held up behind the chunks, and is taken in turn with them.
+    a.send(b_at_a, raw(CHUNK_ACK, 40, 0));
+    std::thread::sleep(Duration::from_millis(500));
+    let first_two: Vec<u8> = (0..2)
+        .map(|_| recv_within(&b, Duration::from_secs(5)).expect("held").1[1])
+        .collect();
+    assert!(first_two.contains(&CHUNK_ACK), "{first_two:?}");
+    let mut chunks = first_two.iter().filter(|k| **k == CHUNK_PUSH).count();
+    while chunks < count as usize {
+        recv_within(&b, Duration::from_secs(10)).expect("chunks were dropped, not slowed");
+        chunks += 1;
     }
-    assert!(saw_small, "metadata never arrived");
-    assert_eq!(chunks, count, "chunks were dropped, not slowed");
+}
+
+#[test]
+fn a_peer_that_floods_does_not_keep_another_out_of_the_inbox() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let c = node(3, &whois, &[]);
+    let b_addr = b.local_addr().to_string();
+    let b_at_a = a.resolve(&b_addr).unwrap();
+    let b_at_c = c.resolve(&b_addr).unwrap();
+    for n in 0..INBOX_PEER_MESSAGES as u32 + 2000 {
+        a.send(b_at_a, raw(CHUNK_ACK, 40, n));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    c.send(b_at_c, raw(CHUNK_ACK, 40, 7));
+    std::thread::sleep(Duration::from_secs(1));
+
+    let soon = (0..3).any(|_| b.recv().is_some_and(|(from, _)| from == c.local()));
+    assert!(soon, "the quiet peer waited behind the flooding one");
 }
 
 // ---- the real whois client, against a stand-in for tailscaled's local API ----

@@ -16,6 +16,11 @@
 
 use crate::error::Error;
 use crate::identity::{Whois, check_allowed};
+pub use crate::queue::{
+    INBOX_BYTES, INBOX_MESSAGES, INBOX_PEER_BULK_BYTES, INBOX_PEER_BULK_MESSAGES, INBOX_PEER_BYTES,
+    INBOX_PEER_MESSAGES,
+};
+use crate::queue::{Inbox as Queued, Slot};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, ring};
@@ -26,7 +31,6 @@ use startfs_core::wake::Waker;
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -41,16 +45,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 const CLOSE_REFUSED: u32 = 1;
 const CLOSE_SUPERSEDED: u32 = 2;
-/// Chunk bytes waiting in the inbox past which a stream stops being read, so QUIC flow control
-/// slows the sender instead of this node's memory growing (#91). Metadata and gossip are exempt.
-pub const INBOX_BULK_LIMIT: u64 = 64 << 20;
+/// How often a held-back stream looks for room again.
 const INBOX_POLL: Duration = Duration::from_millis(5);
 /// Flow-control window of one stream. Every chunk message has a stream of its own, so this is how
 /// much of a chunk can be in flight in one round trip: quinn's default (about 1.25 MiB) holds a
 /// 1 to 4 MiB chunk to a fraction of the link on any path with real latency.
 const STREAM_WINDOW: u32 = 8 << 20;
 /// Flow-control window of a connection, sized for the bulk bytes the replicator allows in flight
-/// to one peer (`BACKLOG_LIMIT`) and the inbox holds back (`INBOX_BULK_LIMIT`).
+/// to one peer (`BACKLOG_LIMIT`) with room for what a full inbox leaves unread. Per peer, it is
+/// also the most the connection buffers beyond the inbox.
 const CONNECTION_WINDOW: u32 = 64 << 20;
 /// Kernel buffer asked for each direction of the UDP socket. The default (about 200 KB) overflows
 /// when a window of data arrives in a burst; the kernel caps the request at `net.core.rmem_max`.
@@ -104,14 +107,11 @@ struct Shared {
     dialed: Mutex<HashMap<NodeId, (quinn::Connection, Option<Instance>)>>,
     /// Names this run of the daemon to the peers it dials.
     instance: Instance,
-    inbox: Mutex<Sender<(NodeId, Vec<u8>)>>,
+    inbox: Arc<Queued>,
     /// Woken when something arrives that the daemon should not leave waiting.
     waker: OnceLock<Arc<Waker>>,
     /// Connections this node has opened to peers, successful or not.
     connects: AtomicU64,
-    /// Messages and bytes sent into the inbox and not yet taken out.
-    inbox_messages: AtomicU64,
-    inbox_bytes: AtomicU64,
     /// Chunk bytes queued or in flight to each peer.
     backlog: Mutex<HashMap<NodeId, u64>>,
     /// How many times messages to each peer were dropped or may have been lost.
@@ -160,15 +160,13 @@ impl Drop for Held {
 impl Shared {
     /// Hand the daemon a message as if `from` had sent it over a working connection.
     fn deliver(&self, from: NodeId, body: Vec<u8>) {
+        let slot = self.inbox.admit((from, false), body.len());
+        self.queue(slot, body);
+    }
+
+    fn queue(&self, slot: Slot, body: Vec<u8>) {
         let background = Message::is_background(&body);
-        self.inbox_messages.fetch_add(1, Ordering::Relaxed);
-        self.inbox_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort: the daemon may have stopped receiving"
-        )]
-        let _ = self.inbox.lock().unwrap().send((from, body));
+        slot.fill(body);
         if !background {
             self.wake();
         }
@@ -205,7 +203,6 @@ impl Shared {
 pub struct QuicTransport {
     shared: Arc<Shared>,
     local_addr: SocketAddr,
-    inbox: Mutex<Receiver<(NodeId, Vec<u8>)>>,
     senders: Mutex<HashMap<NodeId, UnboundedSender<Outgoing>>>,
     endpoint: quinn::Endpoint,
     runtime: Option<tokio::runtime::Runtime>,
@@ -253,7 +250,6 @@ impl QuicTransport {
             endpoint
         };
         let local_addr = endpoint.local_addr()?;
-        let (tx, rx) = channel();
         let shared = Arc::new(Shared {
             local: node_id_for(local_addr),
             version,
@@ -264,11 +260,9 @@ impl QuicTransport {
             links: Mutex::new(HashMap::new()),
             dialed: Mutex::new(HashMap::new()),
             instance: new_instance()?,
-            inbox: Mutex::new(tx),
+            inbox: Arc::default(),
             waker: OnceLock::new(),
             connects: AtomicU64::new(0),
-            inbox_messages: AtomicU64::new(0),
-            inbox_bytes: AtomicU64::new(0),
             backlog: Mutex::new(HashMap::new()),
             losses: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
@@ -278,7 +272,6 @@ impl QuicTransport {
         Ok(Self {
             shared,
             local_addr,
-            inbox: Mutex::new(rx),
             senders: Mutex::new(HashMap::new()),
             endpoint,
             runtime: Some(runtime),
@@ -352,12 +345,7 @@ impl Transport for QuicTransport {
     }
 
     fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
-        let (from, body) = self.inbox.lock().unwrap().try_recv().ok()?;
-        self.shared.inbox_messages.fetch_sub(1, Ordering::Relaxed);
-        self.shared
-            .inbox_bytes
-            .fetch_sub(body.len() as u64, Ordering::Relaxed);
-        Some((from, body))
+        self.shared.inbox.pop()
     }
 
     fn losses(&self, to: NodeId) -> u64 {
@@ -381,10 +369,8 @@ impl Transport for QuicTransport {
     }
 
     fn inbox(&self) -> Option<Inbox> {
-        Some(Inbox {
-            messages: self.shared.inbox_messages.load(Ordering::Relaxed),
-            bytes: self.shared.inbox_bytes.load(Ordering::Relaxed),
-        })
+        let (messages, bytes) = self.shared.inbox.queued();
+        Some(Inbox { messages, bytes })
     }
 
     fn local(&self) -> NodeId {
@@ -510,7 +496,7 @@ async fn serve_connection(shared: Arc<Shared>, incoming: quinn::Incoming) {
         }
     }
     while let Ok(stream) = conn.accept_uni().await {
-        tokio::spawn(read_messages(shared.clone(), peer, stream));
+        tokio::spawn(read_messages(shared.clone(), conn.clone(), peer, stream));
     }
 }
 
@@ -570,7 +556,33 @@ async fn handshake_accept(
     verdict.map(|()| instance)
 }
 
-async fn read_messages(shared: Arc<Shared>, from: NodeId, mut stream: quinn::RecvStream) {
+/// Wait until the inbox has room for a message of `len` bytes from `from`; `None` once the
+/// connection is gone. The peer counts as heard meanwhile: it is there, with more to say.
+async fn room(
+    shared: &Shared,
+    conn: &quinn::Connection,
+    from: NodeId,
+    bulk: bool,
+    len: usize,
+) -> Option<Slot> {
+    loop {
+        shared.heard.lock().unwrap().insert(from, Instant::now());
+        if let Some(slot) = shared.inbox.try_admit((from, bulk), len) {
+            return Some(slot);
+        }
+        if conn.close_reason().is_some() {
+            return None;
+        }
+        tokio::time::sleep(INBOX_POLL).await;
+    }
+}
+
+async fn read_messages(
+    shared: Arc<Shared>,
+    conn: quinn::Connection,
+    from: NodeId,
+    mut stream: quinn::RecvStream,
+) {
     loop {
         let mut len = [0u8; 4];
         if stream.read_exact(&mut len).await.is_err() {
@@ -581,36 +593,22 @@ async fn read_messages(shared: Arc<Shared>, from: NodeId, mut stream: quinn::Rec
             shared.fail(from, Error::MessageTooLarge(len));
             return;
         }
-        // The variant is in the first two bytes: read them, and hold a chunk message back while
-        // the inbox is over its limit, before its body takes any memory. Each chunk is a stream
-        // of its own, so the check cannot wait until after the read.
+        // The variant is in the first two bytes: read them, and hold the message back while the
+        // inbox has no room, before its body takes any memory.
         let mut head = [0u8; 2];
         let head = &mut head[..len.min(2)];
         if stream.read_exact(head).await.is_err() {
             return;
         }
-        let bulk = Message::is_bulk(head);
-        while bulk && shared.inbox_bytes.load(Ordering::Relaxed) > INBOX_BULK_LIMIT {
-            tokio::time::sleep(INBOX_POLL).await;
-        }
+        let Some(slot) = room(&shared, &conn, from, Message::is_bulk(head), len).await else {
+            return;
+        };
         let mut body = head.to_vec();
         body.resize(len, 0);
         if stream.read_exact(&mut body[head.len()..]).await.is_err() {
             return;
         }
-        let background = Message::is_background(&body);
-        shared.inbox_messages.fetch_add(1, Ordering::Relaxed);
-        shared
-            .inbox_bytes
-            .fetch_add(body.len() as u64, Ordering::Relaxed);
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort: the daemon may have stopped receiving"
-        )]
-        let _ = shared.inbox.lock().unwrap().send((from, body));
-        if !background {
-            shared.wake();
-        }
+        shared.queue(slot, body);
         shared.heard.lock().unwrap().insert(from, Instant::now());
     }
 }
