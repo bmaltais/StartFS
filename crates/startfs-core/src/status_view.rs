@@ -1,7 +1,9 @@
 //! `startfs status` as text: a short summary by default, everything with `verbose`.
 
 use crate::control::{FilesystemInfo, MemberStatus, NodeState, ScrubState, Status, Tier, Verdict};
+use crate::members::MemberId;
 use crate::upgrade::Progress;
+use std::net::IpAddr;
 
 /// The state of a node or member as one word.
 pub fn state_word(state: NodeState) -> &'static str {
@@ -25,53 +27,135 @@ fn pad(text: &str, width: usize, right: bool) -> String {
     }
 }
 
+/// What the text calls each member: its host without the domain, and without the port
+/// when all members share one. An IP address, or a name that would stand for two
+/// members, stays the full address.
+struct Names<'a> {
+    members: &'a [MemberStatus],
+    short: Vec<String>,
+}
+
+impl<'a> Names<'a> {
+    fn new(members: &'a [MemberStatus]) -> Self {
+        let port = |a: &'a str| a.rsplit_once(':').map(|(_, p)| p);
+        let shared_port = members
+            .windows(2)
+            .all(|w| port(&w[0].addr) == port(&w[1].addr));
+        let candidates: Vec<String> = members
+            .iter()
+            .map(|m| {
+                let (host, port) = match m.addr.rsplit_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (m.addr.as_str(), None),
+                };
+                if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+                    return m.addr.clone();
+                }
+                let label = host.split('.').next().unwrap_or(host);
+                match port {
+                    Some(port) if !shared_port => format!("{label}:{port}"),
+                    _ => label.to_string(),
+                }
+            })
+            .collect();
+        let short = members
+            .iter()
+            .zip(&candidates)
+            .map(|(m, name)| {
+                if candidates.iter().filter(|c| *c == name).count() > 1 {
+                    m.addr.clone()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect();
+        Self { members, short }
+    }
+
+    fn of(&self, id: MemberId) -> Option<&str> {
+        self.members
+            .iter()
+            .position(|m| m.id == id)
+            .map(|i| self.short[i].as_str())
+    }
+
+    /// The names of the members with these ids.
+    fn list(&self, ids: &[MemberId]) -> String {
+        let names: Vec<&str> = ids.iter().filter_map(|id| self.of(*id)).collect();
+        names.join(", ")
+    }
+
+    /// `text` written elsewhere, with every member's address replaced by its name.
+    fn in_text(&self, text: &str) -> String {
+        let mut by_length: Vec<(&str, &str)> = self
+            .members
+            .iter()
+            .zip(&self.short)
+            .map(|(m, name)| (m.addr.as_str(), name.as_str()))
+            .collect();
+        // Longest first, so an address that ends another one does not cut it up.
+        by_length.sort_by_key(|(addr, _)| std::cmp::Reverse(addr.len()));
+        by_length
+            .into_iter()
+            .filter(|(addr, _)| !addr.is_empty())
+            .fold(text.to_string(), |text, (addr, name)| {
+                text.replace(addr, name)
+            })
+    }
+}
+
 /// The members table: a header and one row per member, every column sized to
-/// its longest entry. The marker for this node ends the row.
-fn members_table(members: &[MemberStatus]) -> String {
-    let mut rows: Vec<[String; 7]> =
-        vec![["ID", "NAME", "STATE", "RELEASE", "SITE", "OFFERED", "RTT"].map(String::from)];
-    for m in members {
-        let mut state = state_word(m.state).to_string();
-        if m.storage_only {
-            state = format!("{state}, storage-only");
-        }
-        if let Some(load) = &m.behind {
-            state = format!("{state}, {}", load.behind_text());
-        }
-        if let Some(step) = &m.upgrade {
-            state = format!("{state}, {}", upgrade_step_text(step));
-        }
-        let dash = |s: &str| {
-            if s.is_empty() {
-                "-".to_string()
-            } else {
-                s.to_string()
-            }
-        };
-        rows.push([
+/// its longest entry. The marker for this node ends the row. A release or site
+/// that every member shares is said once under the table instead.
+fn members_table(names: &Names) -> String {
+    let members = names.members;
+    let release = |m: &MemberStatus| m.release.clone().unwrap_or_default();
+    let site = |m: &MemberStatus| m.site.clone();
+    let shared = |of: &dyn Fn(&MemberStatus) -> String| {
+        let first = members.first().map(of)?;
+        members.iter().all(|m| of(m) == first).then_some(first)
+    };
+    let (all_release, all_site) = (shared(&release), shared(&site));
+    let dash = |s: String| if s.is_empty() { "-".to_string() } else { s };
+    let row = |cells: [String; 7]| -> Vec<String> {
+        cells
+            .into_iter()
+            .enumerate()
+            .filter(|(c, _)| !(*c == 3 && all_release.is_some() || *c == 4 && all_site.is_some()))
+            .map(|(_, cell)| cell)
+            .collect()
+    };
+    let mut rows = vec![row([
+        "ID", "NAME", "STATE", "RELEASE", "SITE", "OFFERED", "RTT",
+    ]
+    .map(String::from))];
+    for (m, name) in members.iter().zip(&names.short) {
+        rows.push(row([
             m.id.to_string(),
-            m.addr.clone(),
-            state,
-            dash(m.release.as_deref().unwrap_or("")),
-            dash(&m.site),
+            name.clone(),
+            state_word(m.state).to_string(),
+            dash(release(m)),
+            dash(site(m)),
             human(m.offer_bytes),
             m.rtt_micros.map_or_else(|| "-".to_string(), rtt_text),
-        ]);
+        ]));
     }
-    let width = |col: usize| {
-        rows.iter()
-            .map(|r| r[col].chars().count())
-            .max()
-            .unwrap_or(0)
-    };
-    let widths: Vec<usize> = (0..7).map(width).collect();
+    let columns = rows[0].len();
+    let widths: Vec<usize> = (0..columns)
+        .map(|col| {
+            rows.iter()
+                .map(|r| r[col].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
     let mut out = String::new();
     for (i, r) in rows.iter().enumerate() {
         let mut line = String::from(" ");
         for (c, cell) in r.iter().enumerate() {
             line.push(' ');
             // Offered space and round-trip time are numbers: right-aligned.
-            line.push_str(&pad(cell, widths[c], c >= 5));
+            line.push_str(&pad(cell, widths[c], c + 2 >= columns));
             line.push(' ');
         }
         if i > 0 && members[i - 1].is_self {
@@ -80,26 +164,52 @@ fn members_table(members: &[MemberStatus]) -> String {
         out.push_str(line.trim_end());
         out.push('\n');
     }
+    let all: Vec<String> = [("release", all_release), ("site", all_site)]
+        .into_iter()
+        .filter_map(|(what, value)| {
+            let value = value.filter(|v| !v.is_empty())?;
+            Some(format!("{what} {value}"))
+        })
+        .collect();
+    if !all.is_empty() {
+        out.push_str(&format!("  all: {}\n", all.join(", ")));
+    }
     out
 }
 
-/// Detail for a member that is not plainly up, after the table: why it cannot
-/// be reached, when it was last seen, how long stand-in copies are kept; with
-/// `verbose`, also the protocol and weight of every member.
-fn member_notes(members: &[MemberStatus], verbose: bool) -> String {
+/// Detail for members, after the table: why one cannot be reached, what the table's
+/// one-word state leaves out, when it was last seen, how long stand-in copies are kept;
+/// with `verbose`, also the protocol and weight of every member. Unless `verbose`, the
+/// members that are up with nothing but stand-ins to report share one line.
+fn member_notes(names: &Names, warnings: &[String], verbose: bool) -> String {
     let mut out = String::new();
-    for m in members {
+    let mut standby: Vec<u64> = Vec::new();
+    for (m, name) in names.members.iter().zip(&names.short) {
         let mut notes: Vec<String> = Vec::new();
         if let Some(why) = &m.problem {
-            notes.push(format!("cannot reach: {why}"));
+            notes.push(format!("cannot reach: {}", names.in_text(why)));
+        }
+        if m.storage_only {
+            notes.push("storage-only".to_string());
+        }
+        if let Some(load) = &m.behind
+            && !warnings
+                .iter()
+                .any(|w| w.starts_with(&m.addr) && w.contains("behind"))
+        {
+            notes.push(load.behind_text());
         }
         match &m.upgrade {
-            Some(Progress::Failed(why)) => notes.push(format!("upgrade failed: {why}")),
-            Some(Progress::WaitingOnMount) => notes.push(
-                "processes are using its mount: free it, or run `startfs update --force`"
-                    .to_string(),
-            ),
-            _ => {}
+            Some(Progress::Failed(why)) => {
+                notes.push(format!("upgrade failed: {}", names.in_text(why)));
+            }
+            Some(step) => {
+                notes.push(upgrade_step_text(step).to_string());
+                if *step == Progress::WaitingOnMount {
+                    notes.push("free its mount, or run `startfs update --force`".to_string());
+                }
+            }
+            None => {}
         }
         if let Some(seen) = m.last_seen {
             notes.push(format!(
@@ -109,6 +219,10 @@ fn member_notes(members: &[MemberStatus], verbose: bool) -> String {
             ));
         }
         if let Some(left) = m.standin_secs_left {
+            if !verbose && notes.is_empty() && m.state == NodeState::Online {
+                standby.push(left);
+                continue;
+            }
             notes.push(format!(
                 "extra copies kept for {} in case it sleeps again",
                 time_left(left)
@@ -123,13 +237,25 @@ fn member_notes(members: &[MemberStatus], verbose: bool) -> String {
             }
         }
         if !notes.is_empty() {
-            out.push_str(&format!("  {} ({}): {}\n", m.addr, m.id, notes.join("; ")));
+            let heading = if verbose { &m.addr } else { name };
+            out.push_str(&format!("  {heading}\n"));
+            for note in notes {
+                out.push_str(&format!("    {note}\n"));
+            }
         }
+    }
+    if let Some(longest) = standby.iter().max() {
+        out.push_str(&format!(
+            "  standby copies: {} member{} slept lately, kept up to {}\n",
+            standby.len(),
+            if standby.len() == 1 { "" } else { "s" },
+            time_left(*longest)
+        ));
     }
     out
 }
 
-/// What a member has got to in the upgrade, for the members table.
+/// What a member has got to in the upgrade, for its note.
 fn upgrade_step_text(step: &Progress) -> &'static str {
     match step {
         Progress::Staging => "staging a release",
@@ -202,11 +328,11 @@ fn efficiency_lines(s: &Status, copies: u32) -> String {
     let e = &s.efficiency;
     let versions = match (&s.filesystem, e.version_bytes) {
         (Some(f), bytes) if bytes > 0 => format!(
-            "  plus {} that only earlier versions use, kept {} after they were replaced (`startfs history PATH`){}\n",
+            "  plus {} only in earlier versions, kept {} (`startfs history PATH`){}\n",
             human(bytes),
             time_left(f.keep_versions_secs),
             if e.mark_bytes > 0 {
-                format!("; {} of it only because of marks", human(e.mark_bytes))
+                format!("; {} held by marks", human(e.mark_bytes))
             } else {
                 String::new()
             }
@@ -239,7 +365,7 @@ fn efficiency_lines(s: &Status, copies: u32) -> String {
     ));
     if e.zstd_chunks > 0 && e.local_plain_bytes > 0 {
         out.push_str(&format!(
-            "  compression saved {} ({:.0}% of this node's chunk bytes were compressed)\n",
+            "  compression saved {} ({:.0}% of chunk bytes here were compressed)\n",
             human(e.local_plain_bytes.saturating_sub(e.local_disk_bytes)),
             100.0 * e.zstd_plain_bytes as f64 / e.local_plain_bytes as f64
         ));
@@ -247,7 +373,7 @@ fn efficiency_lines(s: &Status, copies: u32) -> String {
     let expected = e.referenced_bytes.saturating_mul(u64::from(copies));
     if expected > 0 {
         out.push_str(&format!(
-            "  this node holds {:.1}% of the {} expected across the cluster ({} cop{})\n",
+            "  this node holds {:.1}% of {} expected cluster-wide ({} cop{})\n",
             100.0 * e.local_plain_bytes as f64 / expected as f64,
             human(expected),
             copies,
@@ -256,7 +382,7 @@ fn efficiency_lines(s: &Status, copies: u32) -> String {
     }
     if s.gc.pending_bytes > 0 {
         out.push_str(&format!(
-            "  plus {} on this node that no file uses, waiting for garbage collection\n",
+            "  plus {} here that no file uses, awaiting garbage collection\n",
             human(s.gc.pending_bytes)
         ));
     }
@@ -266,18 +392,12 @@ fn efficiency_lines(s: &Status, copies: u32) -> String {
 
 /// The upgrade under way, or the release the cluster last moved to, and a split cluster.
 /// Unless `verbose`, only what needs attention: an upgrade in progress or a split.
-fn upgrade_lines(
-    u: &crate::control::UpgradeStatus,
-    members: &[MemberStatus],
-    verbose: bool,
-) -> String {
+fn upgrade_lines(u: &crate::control::UpgradeStatus, names: &Names, verbose: bool) -> String {
     let mut out = String::new();
     if !u.complete {
         let how = match (u.lockstep, u.go) {
-            (Some(true), false) => {
-                " (the protocol changes: every member swaps together once all have staged it)"
-            }
-            (Some(true), true) => " (the protocol changes: every member swaps together, now)",
+            (Some(true), false) => " (new protocol: all swap together once staged)",
+            (Some(true), true) => " (new protocol: all are swapping now)",
             (Some(false), _) => " (one member at a time)",
             (None, _) => "",
         };
@@ -289,30 +409,16 @@ fn upgrade_lines(
         ));
     }
     if !u.split.is_empty() {
-        let names: Vec<&str> = members
-            .iter()
-            .filter(|m| u.split.contains(&m.id))
-            .map(|m| m.addr.as_str())
-            .collect();
         out.push_str(&format!(
-            "split: {} speak another protocol than this node and cannot sync with it until they run the same release\n",
-            names.join(", ")
+            "split: {}: another protocol, no sync until releases match\n",
+            names.list(&u.split)
         ));
     }
     out
 }
 
-/// The names of the members with these ids.
-fn names_of<'a>(s: &'a Status, ids: &[crate::members::MemberId]) -> Vec<&'a str> {
-    s.members
-        .iter()
-        .filter(|m| ids.contains(&m.id))
-        .map(|m| m.addr.as_str())
-        .collect()
-}
-
 /// The first line: the verdict and what it comes from.
-fn headline(s: &Status, verdict: Verdict, fs: &FilesystemInfo) -> String {
+fn headline(s: &Status, names: &Names, verdict: Verdict, fs: &FilesystemInfo) -> String {
     let mut causes: Vec<String> = Vec::new();
     let away: Vec<&MemberStatus> = s
         .members
@@ -321,14 +427,18 @@ fn headline(s: &Status, verdict: Verdict, fs: &FilesystemInfo) -> String {
         .collect();
     match away.as_slice() {
         [] => {}
-        [m] => causes.push(format!("{} is {}", m.addr, state_word(m.state))),
+        [m] => causes.push(format!(
+            "{} is {}",
+            names.of(m.id).unwrap_or(&m.addr),
+            state_word(m.state)
+        )),
         many if many.len() <= 3 => {
             let states: Vec<&str> = many.iter().map(|m| state_word(m.state)).collect();
-            let names: Vec<&str> = many.iter().map(|m| m.addr.as_str()).collect();
+            let ids: Vec<MemberId> = many.iter().map(|m| m.id).collect();
             if states.windows(2).all(|w| w[0] == w[1]) {
-                causes.push(format!("{} are {}", names.join(", "), states[0]));
+                causes.push(format!("{} are {}", names.list(&ids), states[0]));
             } else {
-                causes.push(format!("{} are not up", names.join(", ")));
+                causes.push(format!("{} are not up", names.list(&ids)));
             }
         }
         many => causes.push(format!("{} members are not up", many.len())),
@@ -408,9 +518,10 @@ pub fn render(s: &Status, verbose: bool) -> String {
             "{stopping}no filesystem on this node; run `startfs create --name NAME --copies N`\n"
         );
     };
+    let names = Names::new(&s.members);
     let mut out = String::from(stopping);
     if let Some(v) = s.verdict {
-        out.push_str(&headline(s, v, fs));
+        out.push_str(&headline(s, &names, v, fs));
         out.push('\n');
     }
     out.push_str(&format!(
@@ -424,10 +535,15 @@ pub fn render(s: &Status, verbose: bool) -> String {
             other => state_word(other),
         }
     ));
-    out.push_str(&members_table(&s.members));
-    out.push_str(&member_notes(&s.members, verbose));
+    out.push('\n');
+    out.push_str(&members_table(&names));
+    let notes = member_notes(&names, &s.warnings, verbose);
+    if !notes.is_empty() {
+        out.push('\n');
+        out.push_str(&notes);
+    }
     out.push_str(&format!(
-        "usage: {} stored in {} chunks, {} offered, about {} usable\n",
+        "\nusage: {} in {} chunks; {} offered here, ~{} usable\n",
         human(s.usage.stored_bytes),
         s.usage.chunks,
         human(s.usage.offer_bytes),
@@ -455,17 +571,15 @@ pub fn render(s: &Status, verbose: bool) -> String {
             s.staging.chunks
         ));
         if let Some((id, chunks)) = s.staging.waiting_on {
-            let name = s
-                .members
-                .iter()
-                .find(|m| m.id == id)
-                .map_or_else(|| id.0.to_string(), |m| m.addr.clone());
+            let name = names
+                .of(id)
+                .map_or_else(|| id.0.to_string(), str::to_string);
             out.push_str(&format!(", most on {name} ({chunks} chunks)"));
         }
         out.push('\n');
     }
     if let Some(u) = &s.upgrade {
-        out.push_str(&upgrade_lines(u, &s.members, verbose));
+        out.push_str(&upgrade_lines(u, &names, verbose));
     }
     if let Some(r) = &s.repair {
         out.push_str(&format!(
@@ -501,27 +615,27 @@ pub fn render(s: &Status, verbose: bool) -> String {
         }
     }
     if s.gc.purging {
-        out.push_str("garbage collection: purge in progress (deleted data is freed as soon as the gate allows)\n");
+        out.push_str("garbage collection: purge in progress (frees as soon as the gate allows)\n");
     }
     if !s.gc.waiting_on.is_empty() {
         out.push_str(&format!(
-            "garbage collection is waiting to catch up with {} before reclaiming\n",
-            names_of(s, &s.gc.waiting_on).join(", ")
+            "garbage collection waits to catch up with {}\n",
+            names.list(&s.gc.waiting_on)
         ));
     }
     if let Some(t) = &s.tick_busy {
         out.push_str(&format!(
-            "busy: the background tick worked {}% of the last minute (average {} ms); see `startfs activity`\n",
+            "busy: background tick {}% of last minute (avg {} ms); see `startfs activity`\n",
             t.percent, t.avg_ms
         ));
     }
     for w in &s.warnings {
-        out.push_str(&format!("warning: {w}\n"));
+        out.push_str(&format!("warning: {}\n", names.in_text(w)));
     }
     if !s.unheard.is_empty() {
         out.push_str(&format!(
             "partial view: no replication report from {}\n",
-            names_of(s, &s.unheard).join(", ")
+            names.list(&s.unheard)
         ));
     }
     if let Some(f) = s.filesystem.as_ref().filter(|f| !f.dir_copies.is_empty()) {
@@ -540,7 +654,7 @@ pub fn render(s: &Status, verbose: bool) -> String {
                 .map(|m| format!("{} ({})", m.name, crate::fs::restore_point(m.at)))
                 .collect();
             out.push_str(&format!(
-                "marks: {} (versions back to the oldest are kept; `startfs mark list`)\n",
+                "marks: {} (versions since the oldest kept; `startfs mark list`)\n",
                 shown.join(", ")
             ));
         }
@@ -564,13 +678,9 @@ pub fn render(s: &Status, verbose: bool) -> String {
         ));
     }
     for st in &s.stranded {
-        let addr = s
-            .members
-            .iter()
-            .find(|m| m.id == st.member)
-            .map_or("a member", |m| m.addr.as_str());
+        let name = names.of(st.member).unwrap_or("a member");
         out.push_str(&format!(
-            "at risk: {} chunk{} may exist only on {addr} (single copy in its report {} ago)\n",
+            "at risk: {} chunk{} may exist only on {name} (single copy in its report {} ago)\n",
             st.chunks,
             plural(u64::from(st.chunks), "", "s"),
             time_left(st.secs_ago)

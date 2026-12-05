@@ -34,7 +34,7 @@ sample() {
 import re,sys
 t,joiner=sys.argv[1],sys.argv[2]
 g=lambda p:(re.search(p,t,re.M) or [None,None])[1]
-members=re.findall(r'^\s+\d+\s+(\S+):\d+\s+(\S+)',t,re.M)
+members=re.findall(r'^ +\d+ +(\S+) +(up|down|lost|leaving|upgrading|unknown)\b',t,re.M)
 rss=re.search(r'daemon: ([\d.]+) (KiB|MiB|GiB) resident',t)
 mib=float(rss.group(1))*{'KiB':1/1024,'MiB':1,'GiB':1024}[rss.group(2)] if rss else 0
 print("ver=%s data=%s up=%d/%d downothers=%d inbox=%s busy=%s tick=%d rss=%d queue=%s"%(

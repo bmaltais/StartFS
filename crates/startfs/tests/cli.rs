@@ -207,7 +207,7 @@ fn cli_issues_and_revokes_tokens_sets_the_offer_and_lists_members() {
 
     stdout(&startfs(data, &["config", "--offer", "50G"]));
     let text = stdout(&startfs(data, &["status"]));
-    assert!(text.contains("RELEASE"), "{text}");
+    assert!(text.contains("  all: release v"), "{text}");
     assert!(
         text.contains("this node") && text.contains("50.0 GiB"),
         "{text}"
@@ -286,7 +286,7 @@ fn two_daemon_processes_create_join_and_see_each_other_over_quic() {
             assert!(b.contains("100.0 MiB"), "{b}");
             // The member rows line up in columns.
             for text in [&a, &b] {
-                let header = text.lines().find(|l| l.contains("RELEASE")).expect(text);
+                let header = text.lines().find(|l| l.contains("STATE")).expect(text);
                 let rows: Vec<&str> = text
                     .lines()
                     .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()))

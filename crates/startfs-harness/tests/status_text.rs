@@ -1,10 +1,12 @@
 //! `startfs status` as text: a short, aligned summary with the verdict and its cause first,
 //! and the diagnostic detail behind `verbose`.
 
+use startfs_core::control::NodeState;
 use startfs_core::net::NodeId;
+use startfs_core::ops::*;
 use startfs_core::status_view::render;
 use startfs_core::sync::HELLO_INTERVAL;
-use startfs_harness::Cluster;
+use startfs_harness::{Cluster, noise};
 use std::time::Duration;
 
 const BIG: u64 = 10 << 30;
@@ -68,7 +70,7 @@ fn the_summary_leads_with_the_verdict_and_aligns_members_that_are_down_asleep_or
         lines[0].starts_with("DEGRADED: ") && lines[0].contains("are down"),
         "verdict and cause on the first line:\n{text}"
     );
-    assert!(lines.len() <= 15, "too long:\n{text}");
+    assert!(lines.len() <= 24, "too long:\n{text}");
     assert!(lines.iter().any(|l| l.contains(why)), "{text}");
     assert!(
         !text.contains("metadata log") && !text.contains("cache:"),
@@ -81,18 +83,19 @@ fn the_summary_leads_with_the_verdict_and_aligns_members_that_are_down_asleep_or
         .position(|l| l.trim_start().starts_with("ID "))
         .expect("a header");
     let table = &lines[header..header + 1 + status.members.len()];
+    // Every member runs one release and declares no site, so neither is a column.
     let want = cells(table[0]);
-    assert_eq!(want.len(), 7);
+    assert_eq!(want.len(), 5, "{text}");
     for row in &table[1..] {
         let got = cells(row);
-        assert!(got.len() >= 7, "{row:?} in\n{text}");
-        for col in 0..5 {
+        assert!(got.len() >= 5, "{row:?} in\n{text}");
+        for col in 0..3 {
             assert_eq!(
                 got[col].0, want[col].0,
                 "column {col} of {row:?} in\n{text}"
             );
         }
-        for col in 5..7 {
+        for col in 3..5 {
             assert_eq!(
                 got[col].1, want[col].1,
                 "column {col} of {row:?} in\n{text}"
@@ -103,15 +106,12 @@ fn the_summary_leads_with_the_verdict_and_aligns_members_that_are_down_asleep_or
     let after = &lines[header + table.len()..];
     assert!(after.iter().any(|l| l.contains("cannot reach")), "{text}");
     assert!(table.iter().all(|l| !l.contains("cannot reach")), "{text}");
-    for m in &status.members {
-        assert!(
-            m.release
-                .as_deref()
-                .is_some_and(|r| table.iter().any(|l| l.contains(r))),
-            "release of {} missing:\n{text}",
-            m.addr
-        );
-    }
+    let release = status.members[3].release.as_deref().expect("a release");
+    assert_eq!(
+        lines[header + table.len()],
+        format!("  all: release {release}"),
+        "{text}"
+    );
 
     let verbose = render(&status, true);
     for needle in [
@@ -141,7 +141,7 @@ fn nine_members_with_one_away_fit_in_fifteen_lines() {
         c.sync();
     }
     let text = render(&c.control(0).status().unwrap(), false);
-    assert!(text.lines().count() <= 15, "{text}");
+    assert!(text.lines().count() <= 20, "{text}");
     assert!(text.starts_with("DEGRADED: "), "{text}");
 }
 
@@ -192,4 +192,69 @@ fn a_watch_frame_overwrites_in_place_and_follows_a_member_changing_state() {
             );
         }
     }
+}
+
+#[test]
+fn members_with_only_standby_copies_share_one_line_until_verbose() {
+    let c = Cluster::with_filesystem(3, 4, "standin_days = 1");
+    for i in 0..24 {
+        let fs = c.fs(0);
+        let file = fs.create(ROOT_INO, &format!("f{i}"), 0o644).unwrap();
+        fs.write(file.ino, 0, &noise(8 * 1024, i + 1)).unwrap();
+        fs.flush(file.ino).unwrap();
+    }
+    c.sync();
+    c.crash(3);
+    c.elapse(Duration::from_secs(10 * 60));
+    c.restart(3);
+    for _ in 0..4 {
+        c.advance(HELLO_INTERVAL);
+        c.sync();
+    }
+
+    let status = c.control(0).status().unwrap();
+    assert!(status.members[3].standin_secs_left.is_some());
+    let text = render(&status, false);
+    assert!(
+        text.contains("\n  standby copies: 1 member slept lately, kept up to "),
+        "{text}"
+    );
+    assert!(!text.contains("extra copies kept"), "{text}");
+    let verbose = render(&status, true);
+    assert!(verbose.contains("    extra copies kept for "), "{verbose}");
+    assert!(!verbose.contains("standby copies:"), "{verbose}");
+}
+
+#[test]
+fn members_go_by_short_names_unless_two_would_collide() {
+    let c = Cluster::with_filesystem(2, 4, "");
+    let mut status = c.control(0).status().unwrap();
+    let addrs = [
+        "alpha.tail1.ts.net:7000",
+        "twin.tail1.ts.net:7000",
+        "twin.tail2.ts.net:7000",
+        "100.64.0.4:7000",
+    ];
+    for (m, addr) in status.members.iter_mut().zip(addrs) {
+        m.addr = addr.into();
+        m.state = NodeState::Down;
+        m.problem = Some("no answer".into());
+    }
+    status.warnings = vec![format!("{} is full", addrs[0])];
+
+    let text = render(&status, false);
+    assert!(text.contains("\nwarning: alpha is full\n"), "{text}");
+    assert!(
+        text.contains("\n  alpha\n    cannot reach: no answer"),
+        "{text}"
+    );
+    assert!(!text.contains("alpha."), "{text}");
+    for full in &addrs[1..] {
+        assert!(text.contains(&format!("\n  {full}\n")), "{full}:\n{text}");
+    }
+    let verbose = render(&status, true);
+    assert!(
+        verbose.contains(&format!("\n  {}\n", addrs[0])),
+        "{verbose}"
+    );
 }

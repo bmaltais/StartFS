@@ -351,8 +351,10 @@ Examples, with `--copies 2` on a desktop, a laptop and a server:
 Costs and limits:
 
 - `startfs status` shows, after the members table, for each member whose stand-ins are being kept, how long they
-  stay ("extra copies kept for 2d 4h in case it sleeps again"); `status --json` has it as
-  `standin_secs_left` on the member.
+  stay ("extra copies kept for 2d 4h in case it sleeps again"). Members that are up with
+  nothing else to report share one line ("standby copies: 2 members slept lately, kept up
+  to 2d 4h"); `--verbose` lists each. `status --json` has it as `standin_secs_left` on the
+  member.
 - `startfs status` also shows, after the members table, for each member that is down or lost, when it was last
   seen ("last seen 2h 14m ago"). The members pool what they each remember, so the
   freshest sighting anywhere counts, and a restarted daemon still shows the right gap;
@@ -384,20 +386,27 @@ Costs and limits:
 
 `startfs status` answers "is my data safe right now?" in a short summary. The first line
 is the verdict and its cause; then come the members, one aligned row each (number, name,
-state, release, site, offered space, round-trip time), a note under the table for any
-member that is away (why it cannot be reached, when it was last seen), the usage, and
+state, release, site, offered space, round-trip time). Members are named without their
+domain or shared port, and a release or site they all share is said once under the table.
+Notes under the table say what the one-word state leaves out (why a member cannot be
+reached, when it was last seen, storage-only, upgrade steps). Then come the usage and
 only what needs attention: an upgrade or protocol split, a partial view, files not yet
 fully replicated, repair or scrub under way, warnings, and conflicts:
 
 ```
 DEGRADED: surface is down, 3 of 3 copies still possible
 filesystem: home (3 copies), 3 nodes, this node up
-  ID  NAME     STATE  RELEASE  SITE      OFFERED  RTT
-  0   alpha    up     v1.18.6  home    100.0 GiB  340µs (this node)
-  1   beta     up     v1.18.6  cloud     1.0 GiB   12ms
-  2   surface  down   v1.18.6  home    512.0 MiB    -
-  surface (2): last seen 2h 10m ago
-usage: 3.2 GiB stored in 812 chunks, 101.5 GiB offered, about 33.8 GiB usable
+
+  ID  NAME     STATE    OFFERED    RTT
+  0   alpha    up     100.0 GiB  340µs (this node)
+  1   beta     up       1.0 GiB   12ms
+  2   surface  down   512.0 MiB      -
+  all: release v1.18.6, site home
+
+  surface
+    last seen 2h 10m ago
+
+usage: 3.2 GiB in 812 chunks; 100.0 GiB offered here, ~33.8 GiB usable
 ```
 
 `startfs status --verbose` (or `-v`) adds the diagnostic detail: storage and dedup,
