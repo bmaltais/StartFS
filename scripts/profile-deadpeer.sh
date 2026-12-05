@@ -36,7 +36,7 @@ while :; do
   retries=$(echo "$act" | sed -n 's/.*sends: .* \([0-9]*\) retried.*/\1/p' | awk '{s+=$1} END{print s+0}')
   tmo=$(echo "$act" | sed -n 's/.*sends: .* \([0-9]*\) timed out.*/\1/p' | awk '{s+=$1} END{print s+0}')
   q=$(echo "$act" | sed -n 's/^replication queue: \([0-9]*\) chunks.*/\1/p' | head -1)
-  bch=$(timeout 10 "$BIN" --data-dir "$WORK/B/data" status 2>&1 | sed -n 's/^usage: .* stored in \([0-9]*\) chunks.*/\1/p' | head -1)
+  bch=$(timeout 10 "$BIN" --data-dir "$WORK/B/data" status 2>&1 | sed -n 's/^usage: .* in \([0-9]*\) chunks.*/\1/p' | head -1)
   echo "$t,${busy:-},${avg:-},${repl:-},$retries,$tmo,${q:-},${bch:-}" >> "$CSV"
   say "t=$t busy=${busy:-?}% avg=${avg:-?}ms replicate=${repl:-?}ms retried=$retries timedout=$tmo queue=${q:-?} B_chunks=${bch:-?}"
   echo "$act" | grep -m2 "sends:" >> "$WORK/sends.txt" || true
