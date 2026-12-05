@@ -526,6 +526,30 @@ commits, as redb does after an unclean stop).
 #210 are closed on it. Their peak busy is still 96 to 99%; what that time goes to during a build is
 not broken down, since the sampler keeps only the peak.
 
+## 14. Memory of the passes over a large namespace
+
+`scripts/profile-metadata-memory.sh` (2026-12-04): one node, a made-up namespace of 1,079,993
+objects (directories of 100 files; half the files one chunk, half 200 bytes inline; no xattrs, no
+earlier versions, deletes older than the version window), each pass in its own process, peak
+resident memory. A release daemon on a 3.8 GB node had reached 2.2 GB RSS on about 1.08M objects,
+980k of them deleted, and taken the node down.
+
+| Namespace | Pass | 1.18.4 | Live records only |
+|---|---|---|---|
+| 90% deleted | reconcile | 1947 MiB | 214 MiB |
+| 90% deleted | purge of the deleted | 1760 MiB | 73 MiB |
+| none deleted | reconcile | 3101 MiB | 1630 MiB |
+| 108k objects, none deleted | reconcile | 340 MiB | 174 MiB |
+
+Two runs each, equal to within 1 MiB. GC, the used-chunk look and `efficiency` peaked at 72 to
+75 MiB and `df` at 30 MiB (90% deleted); they already read one record at a time. With 90%
+deleted, reconcile took 1.1 to 1.3 s against 2.5 s; with none deleted the two builds' times
+overlapped (8 to 13 s against 10 to 11 s, three alternated runs, loaded machine).
+
+Reconcile still holds every live object, about 1.5 KiB each: a node of 3.8 GB has room for
+something over 1M live files and not for several million. Going further means rebuilding the tree
+a part at a time.
+
 ## Defects found, not fixed
 
 None open. The quadratic write path found here is fixed (section 5), and so is the idle CPU
