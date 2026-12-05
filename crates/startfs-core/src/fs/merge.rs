@@ -5,7 +5,7 @@
 //! all nodes holding the same entries show the same tree.
 
 use super::*;
-use crate::oplog::{StateChunk, StatePin};
+use crate::oplog::{StateChunk, StatePin, covers};
 use redb::ReadableTableMetadata;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry as Slot;
@@ -152,8 +152,22 @@ impl Object {
 /// What a peer needs to catch up with our log.
 pub enum CatchUp {
     Entries(Vec<Entry>),
-    /// What the peer misses was compacted away: start a state transfer.
-    State(StatePin),
+    /// What the peer misses was compacted away: only a state transfer
+    /// ([`LocalFs::state_start`]) brings it on.
+    Compacted {
+        /// Per origin, what was compacted away here: all a state transfer is needed for.
+        below: Frontier,
+    },
+}
+
+/// What this node remembers of the state transfers it is taking in, by encoded pin.
+#[derive(Default)]
+pub(super) struct Transfers {
+    /// Recorded in [`TRANSFERS`] by this run.
+    recorded: HashSet<Vec<u8>>,
+    /// Some of what their chunks said may be missing here: an earlier run took some of
+    /// them, or one failed to apply. Their last chunk does not move this node on.
+    pub(super) suspect: HashSet<Vec<u8>>,
 }
 
 /// An unresolved conflict copy, as shown by `status`.
@@ -758,23 +772,25 @@ impl LocalFs {
     /// when some of those were compacted away, where to start a state transfer.
     pub fn catch_up(&self, have: &Frontier, limit: usize) -> FsResult<CatchUp> {
         let upto = self.durable_frontier();
-        let entries = self.run(false, |t| {
+        self.run(false, |t| {
+            let mut below = Frontier::new();
             for row in t.logbase.iter().map_err(db)? {
                 let (origin, base) = row.map_err(db)?;
-                if have.get(&MemberId(origin.value())).copied().unwrap_or(0) < base.value() {
-                    return Ok(None);
-                }
+                below.insert(MemberId(origin.value()), base.value());
             }
-            Ok(Some(Self::entries_in(t, have, &upto, limit)?))
-        })?;
-        match entries {
-            Some(entries) => Ok(CatchUp::Entries(entries)),
-            // The state sent is all we hold: it has to be durable first.
-            None => {
-                self.sync()?;
-                self.run(false, |t| Ok(CatchUp::State(self.state_pin(t)?)))
+            if covers(have, &below) {
+                Ok(CatchUp::Entries(Self::entries_in(t, have, &upto, limit)?))
+            } else {
+                Ok(CatchUp::Compacted { below })
             }
-        }
+        })
+    }
+
+    /// Where a state transfer that starts now stands.
+    pub fn state_start(&self) -> FsResult<StatePin> {
+        // The state sent is all we hold: it has to be durable first.
+        self.sync()?;
+        self.run(false, |t| self.state_pin(t))
     }
 
     /// Where a state transfer starts: our frontier and clock right now.
@@ -836,52 +852,134 @@ impl LocalFs {
     /// carry on from where the peer's log stood. Returns whether this moved
     /// us forward. Earlier chunks leave our frontier alone, so a transfer that
     /// breaks off never claims history we do not hold.
+    ///
+    /// Invariant: our frontier takes a transfer's pin only in a commit that has
+    /// everything its chunks said, or follows the commits that have. The chunks
+    /// before the last are committed lazily, so a crash can lose them while the
+    /// sender carries on. So the first chunk of a pin is committed durably, with
+    /// the pin recorded, and the last chunk of a pin that an earlier run recorded
+    /// does not move us on. That is refused once: the sender has then finished,
+    /// and what it sends next for the pin starts from the first object.
+    ///
+    /// Only rows that change are written: a member back after a long absence holds
+    /// most of what it is sent, several times over when several members send.
     pub fn apply_state_chunk(&self, chunk: &StateChunk) -> FsResult<bool> {
-        self.run(true, |t| {
-            for (ino, raw) in &chunk.versions {
-                t.join_version(*ino, raw)?;
+        // We hold every entry this state was made of, durably, and a durable frontier
+        // never goes back: nothing of the transfer is news, now or after a crash.
+        if covers(&self.durable_frontier(), &chunk.pin.frontier) {
+            return Ok(false);
+        }
+        let pin = enc(&chunk.pin);
+        let (first, suspect) = {
+            let t = self.transfers.lock().unwrap();
+            (!t.recorded.contains(&pin), t.suspect.contains(&pin))
+        };
+        let durability = if first || chunk.last {
+            Durability::Immediate
+        } else {
+            Durability::None
+        };
+        let applied = self.commit_if(durability, true, |t| {
+            let mut changed = false;
+            if first {
+                t.transfers.insert(pin.as_slice(), ()).map_err(db)?;
+                changed = true;
             }
-            for (ino, raw) in &chunk.objects {
-                let mut o = t.object(*ino)?;
-                for old in o.join(dec(raw)?) {
-                    // The sender's history rows, joined above, say when the version ended. With
-                    // no successor known here (the one that replaced it was too short-lived to
-                    // be kept, so it has no row) a stand-in "ended when it began" would win
-                    // over the sender's row, since the earliest end is kept, and the version
-                    // would be forgotten. Leave it to the rows: one that never arrives was not
-                    // kept at the sender either.
-                    if let Some(until) = t.successor(*ino, &o, old.hlc)? {
-                        t.retire(*ino, old, until)?;
-                    }
-                }
-                t.put_object(*ino, &o)?;
-            }
+            changed |= Self::join_state(t, chunk)?;
             if !chunk.last {
-                return Ok(false);
+                return Ok(((false, Vec::new()), changed));
             }
-            let mut ahead = false;
-            for (origin, next) in &chunk.pin.frontier {
-                if t.next_seq(*origin)? < *next {
-                    ahead = true;
-                    // Entries below it are folded into the state we are given.
-                    t.log
-                        .retain_in((origin.0, 0)..(origin.0, *next), |_, _| false)
-                        .map_err(db)?;
-                    t.frontier.insert(origin.0, *next).map_err(db)?;
-                    t.logbase.insert(origin.0, *next).map_err(db)?;
+            if suspect {
+                t.transfers.remove(pin.as_slice()).map_err(db)?;
+                return Ok(((false, vec![pin.clone()]), true));
+            }
+            let ahead = self.move_to_pin(t, &chunk.pin)?;
+            // Nothing more is to be learnt from the transfers we have now passed.
+            let held = read_frontier(t)?;
+            let mut done = Vec::new();
+            for row in t.transfers.iter().map_err(db)? {
+                let key = row.map_err(db)?.0.value().to_vec();
+                if covers(&held, &dec::<StatePin>(&key)?.frontier) {
+                    done.push(key);
                 }
             }
-            {
-                let mut h = self.hlc.lock().unwrap();
-                *h = Hlc::observe(*h, chunk.pin.hlc, self.clock.now());
-                t.counters.insert("hlc_wall", h.wall).map_err(db)?;
-                t.counters
-                    .insert("hlc_counter", u64::from(h.counter))
-                    .map_err(db)?;
+            for key in &done {
+                t.transfers.remove(key.as_slice()).map_err(db)?;
             }
-            self.settle(t)?;
-            Ok(ahead)
-        })
+            Ok(((ahead, done), true))
+        });
+        let mut transfers = self.transfers.lock().unwrap();
+        match applied {
+            Ok((ahead, forgotten)) => {
+                transfers.recorded.insert(pin);
+                for key in forgotten {
+                    transfers.recorded.remove(&key);
+                    transfers.suspect.remove(&key);
+                }
+                Ok(ahead)
+            }
+            Err(e) => {
+                transfers.suspect.insert(pin);
+                Err(e)
+            }
+        }
+    }
+
+    /// Join the objects and versions of `chunk`; whether anything changed.
+    fn join_state(t: &mut Tables<'_>, chunk: &StateChunk) -> FsResult<bool> {
+        let mut changed = false;
+        for (ino, raw) in &chunk.versions {
+            changed |= t.join_version(*ino, raw)?;
+        }
+        for (ino, raw) in &chunk.objects {
+            let held = t.objects.get(*ino).map_err(db)?.map(|g| g.value().to_vec());
+            let mut o: Object = match &held {
+                Some(raw) => dec(raw)?,
+                None => Object::default(),
+            };
+            for old in o.join(dec(raw)?) {
+                // The sender's history rows, joined above, say when the version ended. With
+                // no successor known here (the one that replaced it was too short-lived to
+                // be kept, so it has no row) a stand-in "ended when it began" would win
+                // over the sender's row, since the earliest end is kept, and the version
+                // would be forgotten. Leave it to the rows: one that never arrives was not
+                // kept at the sender either.
+                if let Some(until) = t.successor(*ino, &o, old.hlc)? {
+                    changed |= t.retire(*ino, old, until)?;
+                }
+            }
+            if held != Some(enc(&o)) {
+                t.put_object(*ino, &o)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Carry on from where the sender of a transfer stood; whether that is further on.
+    fn move_to_pin(&self, t: &mut Tables<'_>, pin: &StatePin) -> FsResult<bool> {
+        let mut ahead = false;
+        for (origin, next) in &pin.frontier {
+            if t.next_seq(*origin)? < *next {
+                ahead = true;
+                // Entries below it are folded into the state we are given.
+                t.log
+                    .retain_in((origin.0, 0)..(origin.0, *next), |_, _| false)
+                    .map_err(db)?;
+                t.frontier.insert(origin.0, *next).map_err(db)?;
+                t.logbase.insert(origin.0, *next).map_err(db)?;
+            }
+        }
+        {
+            let mut h = self.hlc.lock().unwrap();
+            *h = Hlc::observe(*h, pin.hlc, self.clock.now());
+            t.counters.insert("hlc_wall", h.wall).map_err(db)?;
+            t.counters
+                .insert("hlc_counter", u64::from(h.counter))
+                .map_err(db)?;
+        }
+        self.settle(t)?;
+        Ok(ahead)
     }
 
     /// What this node holds of every node's log.

@@ -161,7 +161,9 @@ fn run(dir: &Path, pass: &str) {
             fs.collect_garbage(Duration::from_secs(3600), None, |_, _| false)
                 .expect("gc");
         }
-        "used" => fs.refresh_used(),
+        "used" => {
+            fs.refresh_used();
+        }
         "efficiency" => {
             fs.efficiency().expect("efficiency");
         }

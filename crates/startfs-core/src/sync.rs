@@ -11,12 +11,18 @@
 //! its own (only the last one moves the peer's frontier), so the next is sent
 //! once the transport holds less than a chunk for the peer. A peer that says it
 //! is behind is sent neither.
+//!
+//! A peer that needs state needs it from one member, and nothing says who else is
+//! sending: the members take turns by id, each waiting [`Syncer::set_state_turn`]
+//! per member before it that could serve, and stop once the peer's hellos cover
+//! what they are sending. A loss on the way ends a transfer, since the peer cannot
+//! tell that a chunk is missing: it starts over after the peer's next hello.
 
 use crate::clock::Clock;
 use crate::fs::{CatchUp, LocalFs};
 use crate::members::MemberId;
 use crate::net::{NodeId, Transport};
-use crate::oplog::{Entry, Frontier, StatePin};
+use crate::oplog::{Entry, Frontier, StatePin, covers};
 use crate::ops::{Ino, Nanos};
 use crate::protocol::Message;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -87,6 +93,8 @@ struct Peer {
     lost: bool,
     /// The state transfer being sent to the peer, if one is under way.
     transfer: Option<Transfer>,
+    /// Since when the peer has needed state from us.
+    needs_state_since: Option<Nanos>,
 }
 
 pub struct Syncer {
@@ -95,6 +103,7 @@ pub struct Syncer {
     clock: Arc<dyn Clock>,
     peers: BTreeMap<NodeId, Peer>,
     chunk_bytes: usize,
+    state_turn: Duration,
     /// Peers whose entries were applied lazily and are owed a hello once they are durable.
     owed: BTreeSet<NodeId>,
 }
@@ -107,6 +116,7 @@ impl Syncer {
             clock,
             peers: BTreeMap::new(),
             chunk_bytes: STATE_CHUNK_BYTES,
+            state_turn: Duration::ZERO,
             owed: BTreeSet::new(),
         }
     }
@@ -114,6 +124,11 @@ impl Syncer {
     /// Bound the encoded size of the state chunks sent from now on.
     pub fn set_chunk_bytes(&mut self, bytes: usize) {
         self.chunk_bytes = bytes;
+    }
+
+    /// How long to leave a state transfer to each member whose turn comes before ours.
+    pub fn set_state_turn(&mut self, turn: Duration) {
+        self.state_turn = turn;
     }
 
     /// Exchange logs with exactly these peers.
@@ -185,7 +200,14 @@ impl Syncer {
                     && peer
                         .waiting_since
                         .is_some_and(|t| now.saturating_sub(t) >= STALL.as_nanos() as u64);
-                if went_back || peer.lost {
+                // Somebody else may have caught the peer up while we were sending.
+                if went_back
+                    || peer.lost
+                    || peer
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|t| covers(&f, &t.pin.frontier))
+                {
                     peer.transfer = None;
                 }
                 peer.unanswered.retain(|b| !covers(&f, &b.end));
@@ -211,14 +233,22 @@ impl Syncer {
                 }
             }
             Message::StateChunk(chunk) => {
-                if let Err(e) = self.fs.apply_state_chunk(&chunk) {
+                let moved = self.fs.apply_state_chunk(&chunk).unwrap_or_else(|e| {
                     eprintln!("startfs: cannot apply state from node {}: {e}", from.0);
-                }
+                    false
+                });
                 // Only the last chunk moves our frontier; until then there is
                 // nothing new to tell the peer.
                 if chunk.last {
                     self.note_synced(from);
-                    self.reply_frontier(from);
+                    if moved {
+                        // The others may be sending us the same: they stop on hearing this.
+                        for id in self.peers.keys() {
+                            self.reply_frontier(*id);
+                        }
+                    } else {
+                        self.reply_frontier(from);
+                    }
                 }
             }
             Message::Entries(entries) => self.handle_entries(vec![(from, entries)]),
@@ -380,9 +410,36 @@ impl Syncer {
         true
     }
 
-    /// Send what is due. The members in `behind` are sent hellos and nothing else.
+    /// Whether the turn has come to send `to` our state: every member with a lower id that
+    /// is up and holds what we compacted away goes first, for a turn each.
+    fn state_turn_has_come(
+        &mut self,
+        to: NodeId,
+        below: &Frontier,
+        down: &HashSet<NodeId>,
+    ) -> bool {
+        let now = self.clock.now();
+        let p = self.peers.get_mut(&to).expect("known peer");
+        let since = *p.needs_state_since.get_or_insert(now);
+        let me = self.fs.node();
+        let before = self
+            .peers
+            .iter()
+            .filter(|(id, q)| {
+                **id != to
+                    && !down.contains(id)
+                    && q.member.is_some_and(|m| m < me)
+                    && q.confirmed.as_ref().is_some_and(|f| covers(f, below))
+            })
+            .count() as u32;
+        let wait = self.state_turn.saturating_mul(before);
+        now.saturating_sub(since) >= wait.as_nanos() as u64
+    }
+
+    /// Send what is due. The members in `behind` are sent hellos and nothing else; those
+    /// whose endpoints are in `down` take no turn at state transfers.
     /// Returns whether anything happened.
-    pub fn poll(&mut self, behind: &HashSet<MemberId>) -> bool {
+    pub fn poll(&mut self, behind: &HashSet<MemberId>, down: &HashSet<NodeId>) -> bool {
         let mut busy = false;
         let now = self.clock.now();
         let ids: Vec<NodeId> = self.peers.keys().copied().collect();
@@ -392,6 +449,9 @@ impl Syncer {
             if losses != p.losses {
                 p.losses = losses;
                 p.lost = true;
+                // A chunk may be gone, and the peer cannot tell: no later one may reach it
+                // as part of the same transfer.
+                p.transfer = None;
             }
             let due = self.peers[&id]
                 .last_hello
@@ -420,10 +480,18 @@ impl Syncer {
             let Some(known) = peer.known.clone() else {
                 continue;
             };
+            let lost = peer.lost;
             let entries = match self.fs.catch_up(&known, BATCH) {
                 Ok(CatchUp::Entries(entries)) => entries,
                 // What the peer misses was compacted away: send our state instead.
-                Ok(CatchUp::State(pin)) => {
+                Ok(CatchUp::Compacted { below }) => {
+                    // After a loss, the peer's hello says where to start.
+                    if lost || !self.state_turn_has_come(id, &below, down) {
+                        continue;
+                    }
+                    let Ok(pin) = self.fs.state_start() else {
+                        continue;
+                    };
                     let p = self.peers.get_mut(&id).expect("known peer");
                     p.transfer = Some(Transfer { pin, after: None });
                     self.send_state_chunk(id);
@@ -432,6 +500,10 @@ impl Syncer {
                 }
                 Err(_) => continue,
             };
+            self.peers
+                .get_mut(&id)
+                .expect("known peer")
+                .needs_state_since = None;
             if entries.is_empty() {
                 continue;
             }
@@ -455,9 +527,4 @@ impl Syncer {
         }
         busy
     }
-}
-
-/// Whether `a` holds at least everything `b` does.
-fn covers(a: &Frontier, b: &Frontier) -> bool {
-    b.iter().all(|(o, s)| a.get(o).is_some_and(|x| x >= s))
 }

@@ -146,3 +146,8 @@ pub struct StateChunk {
 
 /// How much of each node's log a peer holds: next expected seq per origin.
 pub type Frontier = BTreeMap<MemberId, u64>;
+
+/// Whether a log held up to `a` has everything one held up to `b` has.
+pub(crate) fn covers(a: &Frontier, b: &Frontier) -> bool {
+    b.iter().all(|(o, s)| a.get(o).is_some_and(|x| x >= s))
+}

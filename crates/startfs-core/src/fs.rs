@@ -45,6 +45,9 @@ const ORPHANS: TableDefinition<&[u8], u64> = TableDefinition::new("orphans");
 /// Earlier versions of objects, derived from the log: (object, the version's
 /// stamp as wall, counter, node) -> the encoded version and what replaced it.
 const HISTORY: TableDefinition<history::Key, &[u8]> = TableDefinition::new("history");
+/// The state transfers this node has taken a chunk of, by encoded pin (see
+/// [`LocalFs::apply_state_chunk`]).
+const TRANSFERS: TableDefinition<&[u8], ()> = TableDefinition::new("transfers");
 
 mod compact;
 mod gc;
@@ -144,6 +147,7 @@ pub(crate) struct Tables<'a> {
     orphans: Table<'a, &'static [u8], u64>,
     logbase: Table<'a, u32, u64>,
     history: Table<'a, history::Key, &'static [u8]>,
+    transfers: Table<'a, &'static [u8], ()>,
 }
 
 impl Tables<'_> {
@@ -319,9 +323,9 @@ pub struct LocalFs {
     version_bytes: AtomicU64,
     /// Bumped by every write commit, so a view derived from the tree knows when it is stale.
     tree_generation: AtomicU64,
-    /// The chunks a file or kept version uses, and the tree generation they were worked
-    /// out at (see [`Self::refresh_used`]).
-    used: Mutex<(Option<u64>, std::collections::HashSet<ChunkId>)>,
+    /// The chunks a file or kept version uses, as last looked up (see
+    /// [`Self::refresh_used`]).
+    used: Mutex<gc::Used>,
     /// The filesystem's copies and the directories with their own (see [`wants`]).
     policy: Mutex<wants::Policy>,
     /// The paths this member keeps in its cache (see [`keep`]).
@@ -365,6 +369,12 @@ pub struct LocalFs {
     stale: AtomicBool,
     /// Objects read to bring the tree up to date with peers' entries.
     tree_reads: AtomicU64,
+    /// Run inside every look at all metadata. For tests.
+    survey_hook: Mutex<Option<SurveyHook>>,
+    /// Run inside every durable commit. For tests.
+    commit_hook: Mutex<Option<SurveyHook>>,
+    /// The state transfers being taken in.
+    transfers: Mutex<merge::Transfers>,
     /// Chunks a write commit has stored and not yet made a file refer to, and the removal
     /// protocol that respects them.
     pins: pins::Pins,
@@ -437,7 +447,29 @@ fn remove_if_present(path: &Path) -> FsResult<()> {
 pub const PLAIN_DB: &str = "meta.redb";
 pub const SEALED_DB: &str = "meta.enc";
 
+/// What [`LocalFs::on_each_survey`] runs.
+type SurveyHook = Arc<dyn Fn() + Send + Sync>;
+
 impl LocalFs {
+    /// Run `hook` inside every look at all metadata from now on, with the locks that look
+    /// holds: how a test makes one slow, or acts while one is under way.
+    pub fn on_each_survey(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.survey_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// Run `hook` inside every durable commit from now on: how a test counts them, or makes
+    /// the disk slow.
+    pub fn on_each_durable_commit(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.commit_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    fn surveying(&self) {
+        let hook = self.survey_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub fn open(
         dir: &Path,
         config: NodeConfig,
@@ -462,7 +494,7 @@ impl LocalFs {
             usable_bytes: AtomicU64::new(0),
             version_bytes: AtomicU64::new(0),
             tree_generation: AtomicU64::new(0),
-            used: Mutex::new((None, std::collections::HashSet::new())),
+            used: Mutex::default(),
             policy: Mutex::default(),
             kept: Mutex::new(keep::Kept {
                 paths: Self::read_kept(dir),
@@ -493,6 +525,9 @@ impl LocalFs {
             batching: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             tree_reads: AtomicU64::new(0),
+            survey_hook: Mutex::new(None),
+            commit_hook: Mutex::new(None),
+            transfers: Mutex::default(),
             pins: pins::Pins::default(),
             lock: Mutex::new(()),
             hlc: Mutex::new(Hlc::ZERO),
@@ -545,6 +580,12 @@ impl LocalFs {
                 };
                 t.put(ROOT_INO, &root)?;
             }
+            // Chunks of these were applied by an earlier run, which may have lost some.
+            let mut suspect = std::collections::HashSet::new();
+            for row in t.transfers.iter().map_err(db)? {
+                suspect.insert(row.map_err(db)?.0.value().to_vec());
+            }
+            self.transfers.lock().unwrap().suspect = suspect;
             // A crash between a batch of applied entries and its reconcile.
             if t.counters.get(STALE).map_err(db)?.is_some() {
                 self.reconcile(t)?;
@@ -713,6 +754,16 @@ impl LocalFs {
         applied: bool,
         f: impl FnOnce(&mut Tables<'_>) -> FsResult<T>,
     ) -> FsResult<T> {
+        self.commit_if(durability, applied, |t| f(t).map(|v| (v, write)))
+    }
+
+    /// [`Self::commit_as`] where `f` says whether it wrote anything to commit.
+    fn commit_if<T>(
+        &self,
+        durability: Durability,
+        applied: bool,
+        f: impl FnOnce(&mut Tables<'_>) -> FsResult<(T, bool)>,
+    ) -> FsResult<T> {
         let _guard = self.lock.lock().unwrap();
         let mut txn = self.db.read().unwrap().begin_write().map_err(db)?;
         txn.set_durability(durability).map_err(db)?;
@@ -729,21 +780,26 @@ impl LocalFs {
                 orphans: txn.open_table(ORPHANS).map_err(db)?,
                 logbase: txn.open_table(LOGBASE).map_err(db)?,
                 history: txn.open_table(HISTORY).map_err(db)?,
+                transfers: txn.open_table(TRANSFERS).map_err(db)?,
             };
             let out = f(&mut t);
             // What a durable commit makes safe to tell peers of.
             let durable = match (&out, durability) {
-                (Ok(_), Durability::Immediate) if write => Some(read_frontier(&t)?),
+                (Ok((_, true)), Durability::Immediate) => Some(read_frontier(&t)?),
                 _ => None,
             };
             out.map(|v| (v, durable))
         };
         match out {
-            Ok((v, durable)) if write => {
+            Ok(((v, true), durable)) => {
                 if !matches!(durability, Durability::None) {
                     // Chunks first: nothing durable may refer to a chunk that is not.
                     self.chunks.sync()?;
                     self.staging.sync()?;
+                    let hook = self.commit_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                 }
                 txn.commit().map_err(db)?;
                 self.tree_generation.fetch_add(1, Ordering::SeqCst);
@@ -776,7 +832,7 @@ impl LocalFs {
             }
             other => {
                 txn.abort().map_err(db)?;
-                other.map(|(v, _)| v)
+                other.map(|((v, _), _)| v)
             }
         }
     }

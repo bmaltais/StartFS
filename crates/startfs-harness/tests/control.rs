@@ -3,6 +3,8 @@
 use startfs_core::control::NodeState;
 use startfs_core::ops::{FsOps, ROOT_INO};
 use startfs_harness::Cluster;
+use std::sync::mpsc;
+use std::time::Duration;
 
 #[test]
 fn create_prints_a_token_with_filesystem_id_and_bootstrap_address() {
@@ -108,4 +110,42 @@ fn the_filesystem_survives_a_daemon_crash_and_restart() {
     c.restart(0);
     let fs = c.control(0).status().unwrap().filesystem.unwrap();
     assert_eq!((fs.name.as_str(), fs.copies), ("home", 3));
+}
+
+/// A crash ends the node's process: no request thread of it may still hold the database open
+/// when it starts again.
+#[test]
+fn a_node_crashed_during_a_request_opens_again() {
+    let c = Cluster::with_filesystem(1, 1, "");
+    let (entered_tx, entered) = mpsc::channel();
+    c.fs(0).on_each_survey(move || {
+        // The test may be gone by the second look.
+        entered_tx.send(()).ok();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let client = c.control(0);
+    std::thread::scope(|scope| {
+        // The answer is lost with the process, or arrives first.
+        scope.spawn(move || client.status().ok());
+        entered
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the status looked at the metadata");
+        c.crash(0);
+        c.restart(0);
+    });
+}
+
+/// A client that connects and says nothing does not keep the node from stopping.
+#[test]
+fn a_silent_client_does_not_keep_a_node_from_stopping() {
+    let c = Cluster::with_filesystem(1, 1, "");
+    let silent =
+        std::os::unix::net::UnixStream::connect(c.data_dir(0).join("control.sock")).unwrap();
+    // A request after it shows the server has taken the silent one.
+    c.control(0).status().unwrap();
+    let started = std::time::Instant::now();
+    c.crash(0);
+    c.restart(0);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(silent);
 }

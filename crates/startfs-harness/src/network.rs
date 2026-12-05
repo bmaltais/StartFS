@@ -31,6 +31,9 @@ struct State {
     notices: HashMap<NodeId, Vec<u8>>,
     /// Every message that was sent over a working link, oldest first.
     traffic: Vec<(NodeId, NodeId, Vec<u8>)>,
+    /// Real time a node spends on each message it sends and each it takes: a slow machine.
+    send_cost: HashMap<NodeId, Duration>,
+    recv_cost: HashMap<NodeId, Duration>,
     /// How many times a node told its transport where a member listens.
     address_lookups: u64,
     /// Messages dropped on each directed link.
@@ -135,6 +138,17 @@ impl SimNetwork {
         self.state.lock().unwrap().delays.insert((from, to), delay);
     }
 
+    /// Make `node` spend `cost` of real time on each message it takes, as a slow machine
+    /// does handling it.
+    pub fn set_recv_cost(&self, node: NodeId, cost: Duration) {
+        self.state.lock().unwrap().recv_cost.insert(node, cost);
+    }
+
+    /// The same for each message `node` sends.
+    pub fn set_send_cost(&self, node: NodeId, cost: Duration) {
+        self.state.lock().unwrap().send_cost.insert(node, cost);
+    }
+
     /// Every message sent so far over a working link, as `(from, to, bytes)`,
     /// oldest first.
     pub fn traffic(&self) -> Vec<(NodeId, NodeId, Vec<u8>)> {
@@ -199,6 +213,17 @@ impl Transport for SimTransport {
             && *version != NOTICE_BYTE
         {
             *version = wire;
+        }
+        let cost = self
+            .net
+            .state
+            .lock()
+            .unwrap()
+            .send_cost
+            .get(&self.node)
+            .copied();
+        if let Some(cost) = cost {
+            std::thread::sleep(cost);
         }
         let mut s = self.net.state.lock().unwrap();
         if !s.reachable(self.node, to) {
@@ -295,6 +320,16 @@ impl Transport for SimTransport {
         Some(Inbox { messages, bytes })
     }
 
+    fn oldest_waiting(&self) -> Option<Duration> {
+        let now = self.net.clock.now();
+        let s = self.net.state.lock().unwrap();
+        s.in_flight
+            .iter()
+            .filter(|m| m.to == self.node && m.deliver_at <= now)
+            .map(|m| Duration::from_nanos(now - m.deliver_at))
+            .max()
+    }
+
     fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
         let now = self.net.clock.now();
         let mut s = self.net.state.lock().unwrap();
@@ -305,6 +340,11 @@ impl Transport for SimTransport {
             .iter()
             .position(|m| m.to == self.node && m.deliver_at <= now)?;
         let m = s.in_flight.remove(pos);
+        if let Some(cost) = s.recv_cost.get(&self.node).copied() {
+            drop(s);
+            std::thread::sleep(cost);
+            s = self.net.state.lock().unwrap();
+        }
         if s.reachable(m.from, m.to) {
             Some((m.from, self.inbound(m.msg)))
         } else {

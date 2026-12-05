@@ -38,6 +38,7 @@ impl LocalFs {
         let mut referenced: HashMap<ChunkId, u64> = HashMap::new();
         let (now, window) = (self.clock.now(), self.window());
         self.run(false, |t| {
+            self.surveying();
             for row in t.inodes.iter().map_err(db)? {
                 let inode = decode(row.map_err(db)?.1.value())?;
                 if inode.kind != FileKind::File {

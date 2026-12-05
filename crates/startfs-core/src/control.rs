@@ -11,12 +11,14 @@ use crate::members::MemberId;
 use crate::ops::Nanos;
 use crate::upgrade::Progress;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -675,6 +677,31 @@ pub struct Server {
     listener: UnixListener,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    requests: Arc<Requests>,
+}
+
+/// The longest [`Server::drop`] waits for requests under way: a stop must not hang on one
+/// that fetches from members that do not answer.
+const REQUESTS_END_WITHIN: Duration = Duration::from_secs(10);
+
+/// The connections whose request threads still hold the daemon.
+#[derive(Default)]
+struct Requests {
+    open: Mutex<HashMap<u64, UnixStream>>,
+    ended: Condvar,
+}
+
+/// Takes its connection out of [`Requests`] when dropped.
+struct OpenRequest {
+    requests: Arc<Requests>,
+    id: u64,
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        self.requests.open.lock().unwrap().remove(&self.id);
+        self.requests.ended.notify_all();
+    }
 }
 
 pub fn serve(daemon: Arc<Daemon>, path: &Path) -> std::io::Result<Server> {
@@ -687,7 +714,10 @@ pub fn serve(daemon: Arc<Daemon>, path: &Path) -> std::io::Result<Server> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let wake_handle = listener.try_clone()?;
+    let requests = Arc::new(Requests::default());
+    let tracked = requests.clone();
     let thread = std::thread::spawn(move || {
+        let mut next = 0;
         while !flag.load(Ordering::SeqCst) {
             // Blocks until a client connects; `Server::drop` connects once to end the wait.
             match listener.accept() {
@@ -695,6 +725,16 @@ pub fn serve(daemon: Arc<Daemon>, path: &Path) -> std::io::Result<Server> {
                     if flag.load(Ordering::SeqCst) {
                         break;
                     }
+                    // A client that cannot be tracked is hung up on.
+                    let Ok(handle) = stream.try_clone() else {
+                        continue;
+                    };
+                    next += 1;
+                    tracked.open.lock().unwrap().insert(next, handle);
+                    let request = OpenRequest {
+                        requests: tracked.clone(),
+                        id: next,
+                    };
                     let d = daemon.clone();
                     std::thread::spawn(move || {
                         #[allow(
@@ -702,6 +742,9 @@ pub fn serve(daemon: Arc<Daemon>, path: &Path) -> std::io::Result<Server> {
                             reason = "a client that hung up cannot be told"
                         )]
                         let _ = answer(&d, stream);
+                        // Only then is the request over: `Server::drop` waits for this.
+                        drop(d);
+                        drop(request);
                     });
                 }
                 // A failed accept (a client that left before it was taken, no descriptors
@@ -716,6 +759,7 @@ pub fn serve(daemon: Arc<Daemon>, path: &Path) -> std::io::Result<Server> {
         listener: wake_handle,
         stop,
         thread: Some(thread),
+        requests,
     })
 }
 
@@ -764,6 +808,25 @@ impl Drop for Server {
             )]
             let _ = t.join();
         }
+        // Nobody may hold the daemon once this returns: the next one opens its database.
+        let open = self.requests.open.lock().unwrap();
+        for stream in open.values() {
+            // Ends the wait for a client that has not said what it wants.
+            #[allow(
+                clippy::let_underscore_must_use,
+                reason = "teardown: the client may have hung up"
+            )]
+            let _ = stream.shutdown(Shutdown::Read);
+        }
+        let (open, waited) = self
+            .requests
+            .ended
+            .wait_timeout_while(open, REQUESTS_END_WITHIN, |open| !open.is_empty())
+            .unwrap();
+        if waited.timed_out() {
+            eprintln!("startfs: stopping with {} requests under way", open.len());
+        }
+        drop(open);
         #[allow(
             clippy::let_underscore_must_use,
             reason = "teardown: the socket file may already be gone"

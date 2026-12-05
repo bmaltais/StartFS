@@ -50,6 +50,12 @@ pub trait Transport: Send + Sync {
     fn inbox(&self) -> Option<Inbox> {
         None
     }
+    /// How long the oldest message that [`recv`](Self::recv) has still to give has waited;
+    /// `None` when none waits or the transport cannot tell. Messages from one peer on one
+    /// kind of stream are given in the order they arrived, so what arrived before that one
+    /// has been given, except what a full inbox has not yet taken in. Required, for the same
+    /// reason as [`set_notice`](Self::set_notice).
+    fn oldest_waiting(&self) -> Option<std::time::Duration>;
     /// The upgrade notice (already encoded) to hand to a peer that cannot talk to this
     /// node because its protocol version differs, or `None` when there is none. A
     /// transport that refuses such a peer before any message reaches the daemon sends
