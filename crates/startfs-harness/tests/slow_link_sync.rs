@@ -24,8 +24,7 @@ fn entries_in_flight_on_a_slow_link_are_not_sent_again() {
     for i in 0..3000 {
         fs.create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
     }
-    // One batch's worth of entries per round trip: 12 batches, 24 s and more each.
-    for _ in 0..480 {
+    for _ in 0..120 {
         c.advance(Duration::from_secs(1));
         c.tick();
     }
@@ -41,4 +40,27 @@ fn entries_in_flight_on_a_slow_link_are_not_sent_again() {
     }
     assert_eq!(distinct.len(), 3000);
     assert_eq!(sent, distinct.len(), "entries were sent more than once");
+}
+
+#[test]
+fn catching_up_on_a_link_with_latency_does_not_wait_for_each_batch_to_be_answered() {
+    let c = Cluster::start(2);
+    let token = c.control(0).create("home", 2).unwrap();
+    c.control(1).join(&token, None).unwrap();
+    c.sync();
+    c.network()
+        .set_delay(NodeId(0), NodeId(1), Duration::from_millis(25));
+    let fs = c.fs(0);
+    for i in 0..5000 {
+        fs.create(ROOT_INO, &format!("tmp{i}"), 0o644).unwrap();
+    }
+    // 20 batches, one a round: one a round trip would take five rounds and more each.
+    let peer = c.fs(1);
+    let mut ticks = 0;
+    while peer.lookup(ROOT_INO, "tmp4999").is_err() {
+        assert!(ticks < 40, "still catching up after {ticks} ticks");
+        c.advance(Duration::from_millis(10));
+        c.tick();
+        ticks += 1;
+    }
 }

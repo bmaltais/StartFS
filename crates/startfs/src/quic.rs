@@ -27,7 +27,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use startfs_core::net::{Inbox, NodeId, Transport};
-use startfs_core::protocol::{Message, NOTICE_BYTE, PROTOCOL_VERSION};
+use startfs_core::protocol::{Category, Message, NOTICE_BYTE, PROTOCOL_VERSION};
 use startfs_core::wake::Waker;
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -389,7 +389,12 @@ impl Transport for QuicTransport {
                 None => queue.push_back((msg, held)),
             }
         } else if self.shared.full(to, bulk, msg.len()) {
-            self.shared.lost(to);
+            // The syncer takes a loss to mean what it sent may be gone, and starts a state
+            // transfer over: report only drops of log entries and state, which it alone
+            // sends. Whatever else is dropped is asked for or sent again on its own.
+            if Message::category(&msg) == Category::Metadata {
+                self.shared.lost(to);
+            }
             return;
         } else {
             let held = Held::new(&self.shared, (to, bulk), msg.len());
@@ -658,8 +663,13 @@ async fn read_messages(
         };
         let mut body = head.to_vec();
         body.resize(len, 0);
-        if stream.read_exact(&mut body[head.len()..]).await.is_err() {
-            return;
+        let mut at = head.len();
+        while at < len {
+            let Ok(Some(n)) = stream.read(&mut body[at..]).await else {
+                return;
+            };
+            at += n;
+            slot.moved();
         }
         shared.queue(slot, body);
         shared.heard.lock().unwrap().insert(from, Instant::now());

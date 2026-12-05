@@ -221,7 +221,9 @@ impl Message {
     /// only grows (`Hello`); members, tokens, key wraps and marks are whole tables whose
     /// entries are never taken out (`Members`, `Tokens`, `KeyWraps`, `Marks`); the
     /// settings win by revision (`Copies`, `KeepVersions`, `DirCopies`); and the receiver
-    /// keeps only the latest `Health`, `Upgrade` and upgrade notice.
+    /// keeps only the latest `Health`, `Upgrade` and upgrade notice. It also takes up the
+    /// intent an `Upgrade` carries, which a sender replaces only with a newer one and
+    /// drops only when it gives it up, so no later message leaves out one still wanted.
     pub fn superseded_kind(raw: &[u8]) -> Option<u8> {
         if raw.first() == Some(&NOTICE_BYTE) {
             return Some(NOTICE_BYTE);

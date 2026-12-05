@@ -5,8 +5,9 @@
 //! partition heals or a node restarts the peers catch each other up without
 //! any leader or quorum.
 //!
-//! A peer is sent no more than it takes. At most one batch's worth of entries
-//! is outstanding to it, until its hellos cover them. A state chunk has no answer of
+//! A peer is sent no more than it takes. Entries go a batch a round, and no more
+//! than [`WINDOW_BYTES`] or [`WINDOW_BATCHES`] of them are outstanding to it until
+//! its hellos cover them. A state chunk has no answer of
 //! its own (only the last one moves the peer's frontier), so the next is sent
 //! once the transport holds less than a chunk for the peer. A peer that says it
 //! is behind is sent neither.
@@ -24,6 +25,13 @@ use std::time::Duration;
 
 pub const HELLO_INTERVAL: Duration = Duration::from_secs(5);
 const BATCH: usize = 256;
+/// The most encoded bytes of entries unconfirmed by one peer; a batch longer than this goes
+/// alone. Half of what the peer's transport holds from us before it stops reading, which
+/// leaves room for the rest of the metadata, and far past what a round trip carries.
+pub const WINDOW_BYTES: usize = 4 << 20;
+/// The most batches of entries unconfirmed by one peer. Writes that trickle in make small
+/// batches, which the byte bound alone would let past the peer's bound on messages.
+pub const WINDOW_BATCHES: usize = 256;
 /// Default bound on the encoded size of one state chunk.
 pub const STATE_CHUNK_BYTES: usize = 1 << 20;
 /// How long a peer may make no progress on what was sent to it before it is sent again, for
@@ -41,6 +49,14 @@ struct Transfer {
     after: Option<Ino>,
 }
 
+/// Entries sent to a peer and not yet confirmed.
+struct Batch {
+    /// What the peer holds once it has them.
+    end: Frontier,
+    /// Their length on the wire.
+    bytes: usize,
+}
+
 #[derive(Default)]
 struct Peer {
     /// The member behind the endpoint when the peer was set.
@@ -55,9 +71,12 @@ struct Peer {
     /// everything up to that (its own word, not a second-hand one).
     synced: Option<Nanos>,
     last_hello: Option<Nanos>,
-    /// The batches of entries sent and not yet confirmed: where each ends and how many
-    /// entries it carried. Together they carry at most [`BATCH`].
-    unanswered: Vec<(Frontier, usize)>,
+    /// The batches of entries sent and not yet confirmed, within [`WINDOW_BYTES`] and
+    /// [`WINDOW_BATCHES`].
+    unanswered: Vec<Batch>,
+    /// The length of a batch that did not fit beside those, so it is not read again until
+    /// it does.
+    held_back: usize,
     /// Since when the peer has been sent what it had not confirmed, and has not moved on
     /// since; `None` when nothing it lacks is outstanding.
     waiting_since: Option<Nanos>,
@@ -124,7 +143,7 @@ impl Syncer {
     }
 
     /// Answer the peers whose entries waited for the durable commit that just happened.
-    /// Returns whether any was waiting: each now sends its next batch.
+    /// Returns whether any was waiting: each may now have room to send more.
     pub fn answer_applied(&mut self) -> bool {
         let owed = std::mem::take(&mut self.owed);
         let any = !owed.is_empty();
@@ -169,9 +188,10 @@ impl Syncer {
                 if went_back || peer.lost {
                     peer.transfer = None;
                 }
-                peer.unanswered.retain(|(end, _)| !covers(&f, end));
+                peer.unanswered.retain(|b| !covers(&f, &b.end));
                 if first || went_back || stalled || peer.lost {
                     peer.unanswered.clear();
+                    peer.held_back = 0;
                     // Start again from what the peer holds by its own word.
                     peer.known = Some(f.clone());
                     peer.waiting_since = None;
@@ -392,14 +412,15 @@ impl Syncer {
                 }
                 continue;
             }
-            let room = BATCH - peer.unanswered.iter().map(|(_, n)| n).sum::<usize>();
-            if room == 0 {
+            let outstanding: usize = peer.unanswered.iter().map(|b| b.bytes).sum();
+            let fits = |bytes| outstanding == 0 || outstanding + bytes <= WINDOW_BYTES;
+            if peer.unanswered.len() >= WINDOW_BATCHES || !fits(peer.held_back) {
                 continue;
             }
             let Some(known) = peer.known.clone() else {
                 continue;
             };
-            let entries = match self.fs.catch_up(&known, room) {
+            let entries = match self.fs.catch_up(&known, BATCH) {
                 Ok(CatchUp::Entries(entries)) => entries,
                 // What the peer misses was compacted away: send our state instead.
                 Ok(CatchUp::State(pin)) => {
@@ -414,16 +435,22 @@ impl Syncer {
             if entries.is_empty() {
                 continue;
             }
+            let end: Frontier = entries.iter().map(|e| (e.origin, e.seq + 1)).collect();
+            let msg = Message::Entries(entries).encode();
+            let fit = fits(msg.len());
             let p = self.peers.get_mut(&id).expect("known peer");
+            p.held_back = if fit { 0 } else { msg.len() };
+            if !fit {
+                continue;
+            }
             p.waiting_since.get_or_insert(now);
             let known = p.known.as_mut().expect("checked above");
-            let mut sent = Frontier::new();
-            for e in &entries {
-                known.insert(e.origin, e.seq + 1);
-                sent.insert(e.origin, e.seq + 1);
-            }
-            p.unanswered.push((sent, entries.len()));
-            self.send(id, &Message::Entries(entries));
+            known.extend(&end);
+            p.unanswered.push(Batch {
+                end,
+                bytes: msg.len(),
+            });
+            self.transport.send(id, msg);
             busy = true;
         }
         busy

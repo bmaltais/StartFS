@@ -130,6 +130,11 @@ impl SimNetwork {
         s.delays.insert((b, a), delay);
     }
 
+    /// Delay the traffic from `from` to `to`, and none the other way.
+    pub fn set_delay_to(&self, from: NodeId, to: NodeId, delay: Duration) {
+        self.state.lock().unwrap().delays.insert((from, to), delay);
+    }
+
     /// Every message sent so far over a working link, as `(from, to, bytes)`,
     /// oldest first.
     pub fn traffic(&self) -> Vec<(NodeId, NodeId, Vec<u8>)> {

@@ -8,7 +8,7 @@
 use startfs::identity::{PeerIdentity, StaticWhois};
 use startfs::quic::{
     INBOX_PEER_BULK_BYTES, INBOX_PEER_BYTES, INBOX_PEER_MESSAGES, OUTBOX_BULK_BYTES, OUTBOX_BYTES,
-    QuicTransport,
+    OUTBOX_MESSAGES, QuicTransport,
 };
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::protocol::{Message, PROTOCOL_VERSION, UpgradeNotice};
@@ -395,6 +395,75 @@ fn what_a_node_queues_for_a_peer_that_takes_nothing_is_bounded() {
     }
     assert!(states.is_sorted() && !states.is_empty(), "{states:?}");
     assert_eq!(health, Some(count - 1));
+}
+
+#[test]
+fn only_dropped_entries_and_state_are_reported_as_lost() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    // Nothing answers there: while the connection is being tried, all that is sent waits.
+    let silent = std::net::UdpSocket::bind(SocketAddr::new(ip(2), 0)).unwrap();
+    let peer = a
+        .resolve(&silent.local_addr().unwrap().to_string())
+        .unwrap();
+    for n in 0..OUTBOX_MESSAGES as u32 + 100 {
+        a.send(peer, raw(CHUNK_ACK, 40, n));
+    }
+    for n in 0..(OUTBOX_BULK_BYTES >> 20) as u32 + 8 {
+        a.send(peer, raw(CHUNK_PUSH, 1 << 20, n));
+    }
+    // The syncer takes a loss to mean a state transfer starts over, and nothing it sent
+    // was among those.
+    assert_eq!(a.losses(peer), 0);
+
+    a.send(peer, raw(ENTRIES, 40, 0));
+    a.send(peer, raw(STATE_CHUNK, 40, 0));
+    assert_eq!(a.losses(peer), 2);
+}
+
+/// A link from `a` to `b` that passes what `a` sends at `rate` bytes a second: the address
+/// at which `a` reaches `b` over it. `b` sees `a` at that address.
+fn slow_link(a: SocketAddr, b: SocketAddr, rate: usize) -> SocketAddr {
+    let relay = std::net::UdpSocket::bind(SocketAddr::new(ip(3), 0)).unwrap();
+    let at = relay.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut datagram = [0u8; 1 << 16];
+        let mut free = Instant::now();
+        while let Ok((len, from)) = relay.recv_from(&mut datagram) {
+            if from == a {
+                std::thread::sleep(free.saturating_duration_since(Instant::now()));
+                free = free.max(Instant::now()) + Duration::from_secs(len as u64) / rate as u32;
+            }
+            let _ = relay.send_to(&datagram[..len], if from == a { b } else { a });
+        }
+    });
+    at
+}
+
+/// Chunks that all arrive a little at a time take longer than the wait after which a stalled
+/// lane admits one more; they are moving, so none is admitted past the bound.
+#[test]
+fn chunks_arriving_slowly_are_bounded_like_any_other() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let link = slow_link(a.local_addr(), b.local_addr(), 8 << 20);
+    let b_at_a = a.resolve(&link.to_string()).unwrap();
+    let (each, count) = (2 << 20, 16u32);
+    for n in 0..count {
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
+    }
+    let start = Instant::now();
+    while b.inbox().unwrap().bytes < INBOX_PEER_BULK_BYTES as u64 {
+        assert!(start.elapsed() < Duration::from_secs(30), "stuck");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let held = b.inbox().unwrap().bytes;
+    assert!(held <= INBOX_PEER_BULK_BYTES as u64, "{held} bytes held");
+    for _ in 0..count {
+        recv_within(&b, Duration::from_secs(10)).expect("held back, not dropped");
+    }
 }
 
 /// Held-back streams hold flow-control credit the others need: with far more sent than the

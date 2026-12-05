@@ -2,6 +2,7 @@
 
 use startfs_core::net::NodeId;
 use startfs_core::protocol::Message;
+use startfs_core::sync::{WINDOW_BATCHES, WINDOW_BYTES};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +18,8 @@ pub const INBOX_PEER_BULK_BYTES: usize = 16 << 20;
 pub const INBOX_MESSAGES: usize = 16384;
 pub const INBOX_BYTES: usize = 64 << 20;
 /// The most metadata messages, and bytes of them, queued for one peer. What would go past
-/// is dropped and counted as lost, and the sender of it sends again.
+/// is dropped, and whatever sent it sends or asks again; dropped log entries and state are
+/// counted as lost, which is what tells the syncer to.
 pub const OUTBOX_MESSAGES: usize = 16384;
 pub const OUTBOX_BYTES: usize = 16 << 20;
 /// The same for chunk messages queued or on their way to one peer.
@@ -26,9 +28,13 @@ pub const OUTBOX_BULK_BYTES: usize = 64 << 20;
 /// A metadata message up to this long is not dropped for the bytes queued, only for the
 /// count: acknowledgements, which let the peer move on, are this small.
 pub const OUTBOX_SMALL: usize = 256;
-/// A lane with streams half read and nothing the daemon can take admits one more after this
-/// long: the half-read ones may be waiting for flow-control credit that the held-back ones
-/// hold, and then nothing else would ever move.
+// The syncer's window of unconfirmed entries must neither fill a peer's inbox lane nor
+// overflow the queue to it.
+const _: () = assert!(2 * WINDOW_BYTES <= INBOX_PEER_BYTES && WINDOW_BYTES < OUTBOX_BYTES);
+const _: () = assert!(2 * WINDOW_BATCHES < INBOX_PEER_MESSAGES);
+/// A lane with streams half read and nothing the daemon can take admits one more once
+/// nothing has arrived for it this long: the half-read ones may be waiting for flow-control
+/// credit that the held-back ones hold, and then nothing else would ever move.
 const STALL_ADMIT: Duration = Duration::from_secs(1);
 
 /// One peer's metadata (`false`) or bulk (`true`) messages. Each lane is first in, first out.
@@ -39,7 +45,8 @@ struct Lane {
     /// Messages and bytes admitted and not yet taken: queued, or still being read.
     held: usize,
     held_bytes: usize,
-    admitted_at: Instant,
+    /// When a message was last admitted or a part of one last arrived.
+    moved_at: Instant,
 }
 
 impl Lane {
@@ -48,7 +55,7 @@ impl Lane {
             queue: VecDeque::new(),
             held: 0,
             held_bytes: 0,
-            admitted_at: Instant::now(),
+            moved_at: Instant::now(),
         }
     }
 }
@@ -97,7 +104,7 @@ impl Inbox {
             && held < INBOX_MESSAGES
             && held_bytes + len <= INBOX_BYTES;
         let unblock =
-            lane.queue.is_empty() && (lane.held == 0 || lane.admitted_at.elapsed() >= STALL_ADMIT);
+            lane.queue.is_empty() && (lane.held == 0 || lane.moved_at.elapsed() >= STALL_ADMIT);
         let replaces = Message::superseded_kind(head)
             .is_some_and(|kind| position(&lane.queue, kind).is_some());
         if !within && !unblock && !replaces {
@@ -105,7 +112,7 @@ impl Inbox {
         }
         lane.held += 1;
         lane.held_bytes += len;
-        lane.admitted_at = Instant::now();
+        lane.moved_at = Instant::now();
         s.held += 1;
         s.held_bytes += len;
         drop(s);
@@ -170,6 +177,12 @@ fn position(queue: &VecDeque<Vec<u8>>, kind: u8) -> Option<usize> {
 }
 
 impl Slot {
+    /// A part of the message arrived, so its lane is not stalled.
+    pub(crate) fn moved(&self) {
+        let mut s = self.inbox.state.lock().unwrap();
+        s.lanes.get_mut(&self.key).expect("admitted").moved_at = Instant::now();
+    }
+
     /// Queue the message this room was held for; `body` is as long as was asked for.
     pub(crate) fn fill(mut self, body: Vec<u8>) {
         debug_assert_eq!(body.len(), self.len);
