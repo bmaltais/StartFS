@@ -45,9 +45,6 @@ const ORPHANS: TableDefinition<&[u8], u64> = TableDefinition::new("orphans");
 /// Earlier versions of objects, derived from the log: (object, the version's
 /// stamp as wall, counter, node) -> the encoded version and what replaced it.
 const HISTORY: TableDefinition<history::Key, &[u8]> = TableDefinition::new("history");
-/// The state transfers this node has taken a chunk of, by encoded pin (see
-/// [`LocalFs::apply_state_chunk`]).
-const TRANSFERS: TableDefinition<&[u8], ()> = TableDefinition::new("transfers");
 
 mod compact;
 mod gc;
@@ -147,7 +144,6 @@ pub(crate) struct Tables<'a> {
     orphans: Table<'a, &'static [u8], u64>,
     logbase: Table<'a, u32, u64>,
     history: Table<'a, history::Key, &'static [u8]>,
-    transfers: Table<'a, &'static [u8], ()>,
 }
 
 impl Tables<'_> {
@@ -373,8 +369,6 @@ pub struct LocalFs {
     survey_hook: Mutex<Option<SurveyHook>>,
     /// Run inside every durable commit. For tests.
     commit_hook: Mutex<Option<SurveyHook>>,
-    /// The state transfers being taken in.
-    transfers: Mutex<merge::Transfers>,
     /// Chunks a write commit has stored and not yet made a file refer to, and the removal
     /// protocol that respects them.
     pins: pins::Pins,
@@ -527,7 +521,6 @@ impl LocalFs {
             tree_reads: AtomicU64::new(0),
             survey_hook: Mutex::new(None),
             commit_hook: Mutex::new(None),
-            transfers: Mutex::default(),
             pins: pins::Pins::default(),
             lock: Mutex::new(()),
             hlc: Mutex::new(Hlc::ZERO),
@@ -580,12 +573,6 @@ impl LocalFs {
                 };
                 t.put(ROOT_INO, &root)?;
             }
-            // Chunks of these were applied by an earlier run, which may have lost some.
-            let mut suspect = std::collections::HashSet::new();
-            for row in t.transfers.iter().map_err(db)? {
-                suspect.insert(row.map_err(db)?.0.value().to_vec());
-            }
-            self.transfers.lock().unwrap().suspect = suspect;
             // A crash between a batch of applied entries and its reconcile.
             if t.counters.get(STALE).map_err(db)?.is_some() {
                 self.reconcile(t)?;
@@ -780,7 +767,6 @@ impl LocalFs {
                 orphans: txn.open_table(ORPHANS).map_err(db)?,
                 logbase: txn.open_table(LOGBASE).map_err(db)?,
                 history: txn.open_table(HISTORY).map_err(db)?,
-                transfers: txn.open_table(TRANSFERS).map_err(db)?,
             };
             let out = f(&mut t);
             // What a durable commit makes safe to tell peers of.

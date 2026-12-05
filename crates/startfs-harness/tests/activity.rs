@@ -228,7 +228,7 @@ fn the_inbox_figures_rise_with_a_burst_and_fall_as_it_is_handled() {
     let inbox = burst.inbox.unwrap();
     assert_eq!(inbox.entries, 50);
     assert!(inbox.bytes.unwrap() >= 500_000);
-    // No bound is configured on it, and the figure says so.
+    // The simulated network bounds nothing, and the figure says so.
     assert_eq!(inbox.limit_bytes, None);
 
     c.sync();

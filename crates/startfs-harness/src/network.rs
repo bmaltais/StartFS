@@ -11,6 +11,8 @@ struct InFlight {
     deliver_at: Nanos,
     from: NodeId,
     to: NodeId,
+    /// The connection it is on its way over.
+    connection: u64,
     msg: Vec<u8>,
 }
 
@@ -38,9 +40,20 @@ struct State {
     address_lookups: u64,
     /// Messages dropped on each directed link.
     losses: HashMap<(NodeId, NodeId), u64>,
+    /// The number of the connection in use on each directed link: whatever loses a
+    /// message ends it.
+    connections: HashMap<(NodeId, NodeId), u64>,
+    /// Nodes whose state transfers go out without their opening.
+    no_openings: HashSet<NodeId>,
 }
 
 impl State {
+    /// A message from `from` to `to` was dropped, which the sender's transport counts.
+    fn lose(&mut self, from: NodeId, to: NodeId) {
+        *self.losses.entry((from, to)).or_default() += 1;
+        *self.connections.entry((from, to)).or_default() += 1;
+    }
+
     fn reachable(&self, from: NodeId, to: NodeId) -> bool {
         !self.down.contains(&from)
             && !self.down.contains(&to)
@@ -117,6 +130,20 @@ impl SimNetwork {
         }
     }
 
+    /// The connection from `from` to `to` dies with what is on its way, and `from` is not
+    /// told: what it sends next arrives over a new one. A real sender learns of this only when
+    /// it next has something to send, and one on release 1.18.5 carries on regardless.
+    pub fn break_link(&self, from: NodeId, to: NodeId) {
+        let mut s = self.state.lock().unwrap();
+        s.in_flight.retain(|m| m.from != from || m.to != to);
+        *s.connections.entry((from, to)).or_default() += 1;
+    }
+
+    /// `node` opens no state transfer with a chunk of nothing, as release 1.18.5 does not.
+    pub fn send_no_openings(&self, node: NodeId) {
+        self.state.lock().unwrap().no_openings.insert(node);
+    }
+
     /// Make `from` report `why` as the reason it cannot reach `to` (`None` clears it).
     pub fn set_error(&self, from: NodeId, to: NodeId, why: Option<&str>) {
         let mut s = self.state.lock().unwrap();
@@ -171,6 +198,11 @@ impl SimNetwork {
         if down {
             s.down.insert(node);
             s.in_flight.retain(|m| m.to != node && m.from != node);
+            for ((from, to), connection) in &mut s.connections {
+                if *from == node || *to == node {
+                    *connection += 1;
+                }
+            }
         } else {
             s.down.remove(&node);
         }
@@ -226,14 +258,21 @@ impl Transport for SimTransport {
             std::thread::sleep(cost);
         }
         let mut s = self.net.state.lock().unwrap();
+        if s.no_openings.contains(&self.node)
+            && matches!(Message::decode(&msg), Ok(Message::StateChunk(c)) if c.opens())
+        {
+            return;
+        }
         if !s.reachable(self.node, to) {
-            *s.losses.entry((self.node, to)).or_default() += 1;
+            s.lose(self.node, to);
             return;
         }
         s.traffic.push((self.node, to, msg.clone()));
         let delay = s.delays.get(&(self.node, to)).copied().unwrap_or_default();
         let deliver_at = self.net.clock.now() + delay.as_nanos() as u64;
+        let connection = *s.connections.entry((self.node, to)).or_default();
         s.in_flight.push(InFlight {
+            connection,
             deliver_at,
             from: self.node,
             to,
@@ -317,7 +356,11 @@ impl Transport for SimTransport {
             .iter()
             .filter(|m| m.to == self.node && m.deliver_at <= now);
         let (messages, bytes) = waiting.fold((0, 0), |(n, b), m| (n + 1, b + m.msg.len() as u64));
-        Some(Inbox { messages, bytes })
+        Some(Inbox {
+            messages,
+            bytes,
+            limit_bytes: None,
+        })
     }
 
     fn oldest_waiting(&self) -> Option<Duration> {
@@ -330,7 +373,7 @@ impl Transport for SimTransport {
             .max()
     }
 
-    fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
+    fn recv_on_connection(&self) -> Option<(NodeId, u64, Vec<u8>)> {
         let now = self.net.clock.now();
         let mut s = self.net.state.lock().unwrap();
         // Oldest deliverable message first; re-check reachability so a
@@ -346,9 +389,9 @@ impl Transport for SimTransport {
             s = self.net.state.lock().unwrap();
         }
         if s.reachable(m.from, m.to) {
-            Some((m.from, self.inbound(m.msg)))
+            Some((m.from, m.connection, self.inbound(m.msg)))
         } else {
-            *s.losses.entry((m.from, m.to)).or_default() += 1;
+            s.lose(m.from, m.to);
             None
         }
     }

@@ -4,7 +4,6 @@ use super::standing::Judged;
 use super::{Daemon, UNCLAIMED_REPLY_BYTES, answer_bytes};
 use crate::activity::{ActivityReport, PeerActivity, QueueActivity, Structure, Structures};
 use crate::error::Error;
-use crate::net::Inbox;
 
 /// A shorter window says too little to hint at a busy tick.
 const MIN_HINT_WINDOW_SECS: f64 = 10.0;
@@ -68,10 +67,10 @@ impl Daemon {
             inbox: self
                 .transport()
                 .and_then(|t| t.inbox())
-                .map(|Inbox { messages, bytes }| Structure {
-                    entries: messages,
-                    bytes: Some(bytes),
-                    limit_bytes: None,
+                .map(|inbox| Structure {
+                    entries: inbox.messages,
+                    bytes: Some(inbox.bytes),
+                    limit_bytes: inbox.limit_bytes,
                 }),
             chunk_replies: Some(Structure {
                 entries: reply_entries,

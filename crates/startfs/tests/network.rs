@@ -2,6 +2,7 @@
 
 use startfs::identity::{PeerIdentity, StaticWhois, Whois};
 use startfs::node::{self, Ticker};
+use startfs::quic::INBOX_BYTES;
 use startfs_core::clock::SystemClock;
 use startfs_core::config::Config;
 use startfs_core::control::{Request, Response};
@@ -158,6 +159,16 @@ fn new_data_is_replicated_to_the_other_node_over_quic() {
 
     wait_until("B to hold a replica", || b.status().usage.chunks > 0);
     wait_until("A to see two copies", || a.status().unreplicated.is_empty());
+}
+
+#[test]
+fn activity_reports_the_bound_on_the_inbox() {
+    let a = Node::start(1, tailnet(), 1 << 30);
+    let Response::Activity(report) = a.call(Request::Activity) else {
+        panic!("no activity report");
+    };
+    let inbox = report.structures.inbox.expect("an inbox");
+    assert_eq!(inbox.limit_bytes, Some(INBOX_BYTES as u64));
 }
 
 #[test]
