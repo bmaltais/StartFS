@@ -40,6 +40,11 @@ impl NodeFs {
         self.fs().expect("node is up").on_each_survey(hook);
     }
 
+    /// Run `hook` inside every durable commit this node makes (until it restarts).
+    pub fn on_each_durable_commit(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.fs().expect("node is up").on_each_durable_commit(hook);
+    }
+
     fn fs(&self) -> FsResult<Arc<LocalFs>> {
         self.slot.lock().unwrap().clone().ok_or(FsError::NodeDown)
     }

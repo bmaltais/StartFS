@@ -446,6 +446,7 @@ Data lives in `~/.local/share/startfs` (override with `--data-dir`). Defaults:
 | `behind_inbox_messages` | 5000 | messages waiting in a peer's inbox from which this node sends it nothing new until it drains (0 = off) |
 | `scrub_period_secs` | 30 days | full integrity pass period |
 | `state_chunk_bytes` | 1 MiB | size of each piece when sending the whole metadata state to a member that missed a log compaction |
+| `state_turn_secs` | 300 | how long this node leaves such a member to each member with a lower id that can serve it, before it sends its state too |
 | `activity` | `true` | keep the counters and tick timers behind `startfs activity` (a rolling minute, in memory); `startfs config --activity on\|off` changes it until the daemon restarts |
 | `mountpoint` | unset | mount here when `--mount` is not given |
 | `allowed_tags` | `[]` | Tailscale ACL tags a peer must carry (empty: any tailnet machine) |

@@ -116,16 +116,21 @@ impl Tables<'_> {
 
     /// Keep `version` of `ino` as replaced at `until`. Recording it again keeps
     /// the earliest replacement, so the result does not depend on arrival order.
-    pub(super) fn retire(&mut self, ino: Ino, version: Version, until: Hlc) -> FsResult<()> {
+    ///
+    /// Returns whether that changed what is kept.
+    pub(super) fn retire(&mut self, ino: Ino, version: Version, until: Hlc) -> FsResult<bool> {
         let k = key(ino, version.hlc);
-        let until = match self.history.get(k).map_err(db)? {
-            Some(g) => dec::<Past>(g.value())?.until.min(until),
+        let held = self.history.get(k).map_err(db)?.map(|g| g.value().to_vec());
+        let until = match &held {
+            Some(raw) => dec::<Past>(raw)?.until.min(until),
             None => until,
         };
-        self.history
-            .insert(k, enc(&Past { version, until }).as_slice())
-            .map_err(db)?;
-        Ok(())
+        let raw = enc(&Past { version, until });
+        if held.as_ref() == Some(&raw) {
+            return Ok(false);
+        }
+        self.history.insert(k, raw.as_slice()).map_err(db)?;
+        Ok(true)
     }
 
     /// A version derived from `of` stamped `by` arrived: if `of` is already
@@ -163,7 +168,7 @@ impl Tables<'_> {
     }
 
     /// Fold in a version a peer sent in a state transfer.
-    pub(super) fn join_version(&mut self, ino: Ino, raw: &[u8]) -> FsResult<()> {
+    pub(super) fn join_version(&mut self, ino: Ino, raw: &[u8]) -> FsResult<bool> {
         let past: Past = dec(raw)?;
         self.retire(ino, past.version, past.until)
     }

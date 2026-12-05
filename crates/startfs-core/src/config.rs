@@ -79,6 +79,9 @@ pub struct Config {
     /// Most bytes (encoded, roughly) in one piece when this node sends its
     /// whole merge state to a member that missed a log compaction.
     pub state_chunk_bytes: usize,
+    /// How long this node leaves a member that needs its whole state to each member
+    /// whose turn comes first (those with lower ids), before it sends too.
+    pub state_turn_secs: u64,
     /// Whether the daemon keeps the counters and timers behind `startfs
     /// activity` (a rolling minute, in memory). `startfs config --activity
     /// on|off` changes it until the daemon restarts.
@@ -116,6 +119,7 @@ impl Default for Config {
             behind_inbox_messages: 5000,
             scrub_period_secs: 30 * 24 * 3600,
             state_chunk_bytes: crate::sync::STATE_CHUNK_BYTES,
+            state_turn_secs: 300,
             activity: true,
             mountpoint: None,
             allowed_tags: Vec::new(),

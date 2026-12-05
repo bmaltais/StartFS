@@ -215,7 +215,20 @@ same code with a different membership scope.
   stream. The sender pins its frontier when it starts; the receiver joins each chunk's registers as it
   arrives (idempotent) and moves its frontier only with the last chunk, so a transfer that breaks off
   never claims history the receiver lacks. If the peer's next `Hello` after the last chunk still shows
-  it behind, the transfer starts over. Superseded-version bookkeeping and tombstones are only purged
+  it behind, the transfer starts over.
+- **Many senders, one receiver:** every member that compacted can serve a returning one, and nothing
+  on the wire says who is. Senders take turns: each waits `state_turn_secs` (300) for every member
+  with a lower id that is up and holds what was compacted, and drops its transfer when the receiver's
+  `Hello` covers the pin. Members on earlier releases all start at once, so the receiver bears that
+  too: it ignores chunks whose pin its durable frontier covers, writes only rows that differ, and
+  commits a chunk that changes nothing not at all.
+- **What a crash or a loss may take:** the chunks before the last are committed lazily. Invariant:
+  the frontier takes a pin only in a commit that has what every chunk said, or follows the commits
+  that have. So the first chunk of a pin is committed durably with the pin recorded (`transfers`
+  table), and after a restart the last chunk of a recorded pin is refused once; the sender then
+  sends the whole state again. A chunk that fails to apply does the same. The receiver cannot see a
+  chunk lost on the way, so a sender drops its transfer as soon as the transport reports a loss
+  (a member on an earlier release carries on until the receiver's next `Hello`). Superseded-version bookkeeping and tombstones are only purged
   when every member, lost ones included, has reported the same frontier; a member that is gone for good has to be
   removed to unblock that. A node offline longer than the retention period is not otherwise
   special: its state joins in like any other.

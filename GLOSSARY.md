@@ -31,6 +31,9 @@ _Avoid_: Snapshot, full sync
 **State chunk**:
 One bounded piece of a state transfer.
 
+**State turn**:
+How long a member leaves a receiver that needs state to each member with a lower id that can serve it, before it starts a state transfer too.
+
 **Durable frontier**:
 How far each member's log a node holds as of its last durable commit. Its hellos report this, and it passes on no entry beyond it, so a power cut there cannot take back what peers were told. Peers' entries it applied lazily lie beyond it until the next durable commit.
 _Avoid_: Synced frontier

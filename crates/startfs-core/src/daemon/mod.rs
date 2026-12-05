@@ -406,6 +406,7 @@ impl Daemon {
             Arc::new(CountingTransport::new(transport, self.activity.clone()));
         let mut syncer = Syncer::new(self.fs.clone(), transport.clone(), self.clock.clone());
         syncer.set_chunk_bytes(self.config.state_chunk_bytes);
+        syncer.set_state_turn(Duration::from_secs(self.config.state_turn_secs));
         *self.syncer.lock().unwrap() = Some(syncer);
         self.membership.lock().unwrap().refresh_self(
             &self.addr(),
@@ -527,8 +528,17 @@ impl Daemon {
         busy |= self.keepalive();
         timer.phase(Phase::Gossip);
         let behind = self.behind.lock().unwrap().clone();
+        let now = self.clock.now();
+        let down: HashSet<NodeId> = self
+            .membership
+            .lock()
+            .unwrap()
+            .peers()
+            .into_iter()
+            .filter(|p| !self.liveness.is_up(*p, now))
+            .collect();
         if let Some(s) = self.syncer.lock().unwrap().as_mut() {
-            busy |= s.poll(&behind);
+            busy |= s.poll(&behind, &down);
         }
         timer.phase(Phase::Sync);
         busy |= self
