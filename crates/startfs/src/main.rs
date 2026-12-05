@@ -12,6 +12,7 @@ use startfs_core::fs::NodeConfig;
 use startfs_core::members::MemberId;
 use startfs_core::power::SystemPower;
 use startfs_core::status_view::{human, ratio, render, state_word, watch_frame};
+use startfs_core::top_view::Top;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -34,6 +35,11 @@ commands:
                                       storage, cache, scrub, log; --json: everything, as JSON, for
                                       scripts and GUIs; --watch: redraw it in place every
                                       2 seconds, or every SECONDS, until Ctrl-C)
+  top [--interval SECONDS]            live view on one screen: verdict, members and their
+                                      traffic, tick, queue, daemon and machine load, with short
+                                      histories; activity is read every second (or every
+                                      SECONDS), status every 10 s; Ctrl-C quits. Not on a
+                                      terminal: print one frame and exit
   activity [--json]                   show this node's recent traffic, tick timings, queues and
                                       memory over the last minute (--json: as JSON)
   purge                               free the data of deleted files on every member now, instead
@@ -405,6 +411,16 @@ fn run(mut args: Vec<String>) -> Result<(), CliError> {
             }
             Ok(())
         }
+        "top" => {
+            let interval = match rest.iter().position(|a| a == "--interval") {
+                Some(i) => parse_interval(
+                    rest.get(i + 1)
+                        .ok_or_else(|| CliError::MissingValue("--interval".to_string()))?,
+                )?,
+                None => Duration::from_secs(1),
+            };
+            top(socket, interval)
+        }
         "activity" => {
             let report = Client::new(socket).activity()?;
             if rest.iter().any(|a| a == "--json") {
@@ -663,10 +679,6 @@ fn terminal_size() -> (usize, usize) {
     }
 }
 
-/// `startfs status --watch`: redraw the summary in place on the terminal's alternate screen
-/// until Ctrl-C (or SIGTERM), then give the screen and the cursor back. The daemon is asked
-/// once per refresh and only while this runs; a daemon that cannot be reached shows as a
-/// line and the watch carries on.
 fn config(rest: &[String], socket: PathBuf) -> Result<(), CliError> {
     if let Some(bytes) = optional_size(rest, "--offer")? {
         Client::new(socket.clone()).set_offer(bytes)?;
@@ -716,11 +728,40 @@ fn config(rest: &[String], socket: PathBuf) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `startfs status --watch`: redraw the summary in place on the terminal's alternate screen
+/// until Ctrl-C (or SIGTERM), then give the screen and the cursor back. The daemon is asked
+/// once per refresh and only while this runs; a daemon that cannot be reached shows as a
+/// line and the watch carries on.
 fn watch_status(client: &Client, verbose: bool, interval: Duration) -> Result<(), CliError> {
-    use std::io::{IsTerminal, Write};
+    use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() {
         return Err(CliError::WatchNeedsTerminal);
     }
+    on_alternate_screen(|draw| {
+        while !WATCH_STOP.load(Ordering::SeqCst) {
+            let mut text = match client.status() {
+                Ok(status) => render(&status, verbose),
+                Err(e) => format!("cannot reach the daemon: {e}\n"),
+            };
+            text.push_str(&format!(
+                "\nwatching every {}s, Ctrl-C to quit\n",
+                interval.as_secs_f64()
+            ));
+            let (rows, cols) = terminal_size();
+            if !draw(watch_frame(&text, rows, cols).as_bytes()) {
+                break; // the terminal is gone
+            }
+            sleep_unless_stopped(interval);
+        }
+    });
+    Ok(())
+}
+
+/// Runs `body` on the terminal's alternate screen with the cursor hidden, and gives both
+/// back when it returns. Ctrl-C and SIGTERM set [`WATCH_STOP`] for it to return on. `body`
+/// gets the writer, which answers false once the terminal is gone.
+fn on_alternate_screen(body: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool)) {
+    use std::io::Write;
     // SAFETY: the handler only stores to an atomic flag, which is async-signal-safe.
     unsafe {
         libc::signal(
@@ -734,28 +775,76 @@ fn watch_status(client: &Client, verbose: bool, interval: Duration) -> Result<()
     }
     let mut out = std::io::stdout();
     let mut draw = |bytes: &[u8]| out.write_all(bytes).and_then(|()| out.flush()).is_ok();
-    if !draw(b"\x1b[?1049h\x1b[?25l\x1b[2J") {
+    if draw(b"\x1b[?1049h\x1b[?25l\x1b[2J") {
+        body(&mut draw);
+        draw(b"\x1b[?25h\x1b[?1049l");
+    }
+}
+
+fn sleep_unless_stopped(time: Duration) {
+    let until = Instant::now() + time;
+    while Instant::now() < until && !WATCH_STOP.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `status` scans the database, so `top` leaves this long between an answer and the next ask.
+const TOP_STATUS_EVERY: Duration = Duration::from_secs(10);
+
+/// `startfs top`: [`Top`] redrawn in place until Ctrl-C. `activity` and `status` are each
+/// asked from a thread of their own, one request at a time, so a slow answer neither stops
+/// the screen nor piles requests up. Off a terminal: one frame, then exit.
+fn top(socket: PathBuf, interval: Duration) -> Result<(), CliError> {
+    use std::io::IsTerminal;
+    use std::sync::mpsc::{Sender, channel};
+    let start = Instant::now();
+    let mut view = Top::new(interval);
+    if !std::io::stdout().is_terminal() {
+        let client = Client::new(socket);
+        let activity = client.activity()?;
+        view.activity(start.elapsed(), Ok(activity));
+        let status = client.status()?;
+        view.status(start.elapsed(), Ok(status));
+        print!("{}", view.render(start.elapsed(), usize::MAX, 80));
         return Ok(());
     }
-    while !WATCH_STOP.load(Ordering::SeqCst) {
-        let mut text = match client.status() {
-            Ok(status) => render(&status, verbose),
-            Err(e) => format!("cannot reach the daemon: {e}\n"),
-        };
-        text.push_str(&format!(
-            "\nwatching every {}s, Ctrl-C to quit\n",
-            interval.as_secs_f64()
-        ));
-        let (rows, cols) = terminal_size();
-        if !draw(watch_frame(&text, rows, cols).as_bytes()) {
-            break; // the terminal is gone
-        }
-        let until = Instant::now() + interval;
-        while Instant::now() < until && !WATCH_STOP.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    type Update = Box<dyn FnOnce(&mut Top, Duration) + Send>;
+    /// Asks until nobody listens; the thread ends with the process.
+    fn poll(updates: Sender<Update>, every: Duration, ask: impl Fn() -> Update + Send + 'static) {
+        std::thread::spawn(move || {
+            while updates.send(ask()).is_ok() {
+                std::thread::sleep(every);
+            }
+        });
     }
-    draw(b"\x1b[?25h\x1b[?1049l");
+    let (sender, updates) = channel::<Update>();
+    let client = Client::new(socket.clone());
+    poll(sender.clone(), interval, move || {
+        let answer = client.activity().map_err(|e| e.to_string());
+        Box::new(move |view, now| view.activity(now, answer))
+    });
+    let client = Client::new(socket);
+    poll(sender, TOP_STATUS_EVERY, move || {
+        let answer = client.status().map_err(|e| e.to_string());
+        Box::new(move |view, now| view.status(now, answer))
+    });
+    on_alternate_screen(|draw| {
+        let mut shown = String::new();
+        while !WATCH_STOP.load(Ordering::SeqCst) {
+            for update in updates.try_iter() {
+                update(&mut view, start.elapsed());
+            }
+            let (rows, cols) = terminal_size();
+            let frame = watch_frame(&view.render(start.elapsed(), rows, cols), rows, cols);
+            if frame != shown {
+                if !draw(frame.as_bytes()) {
+                    break; // the terminal is gone
+                }
+                shown = frame;
+            }
+            sleep_unless_stopped(Duration::from_millis(50));
+        }
+    });
     Ok(())
 }
 
@@ -781,6 +870,7 @@ fn check_arguments(command: &str, args: &[String]) -> Result<(), CliError> {
             &["--json", "--verbose", "-v", "--watch"],
             0,
         ),
+        "top" => (&["--interval"], &[], 0),
         "activity" | "stats" => (&[], &["--json"], 0),
         "history" => (&[], &["--json"], 1),
         "restore" => (&["--at"], &[], 1),

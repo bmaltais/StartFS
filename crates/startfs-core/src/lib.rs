@@ -24,6 +24,7 @@ pub mod resources;
 pub mod scrub;
 pub mod status_view;
 pub mod sync;
+pub mod top_view;
 pub mod upgrade;
 pub mod wake;
 

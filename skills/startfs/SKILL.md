@@ -101,6 +101,7 @@ call for a new machine to join, or `remove` once the machine is gone for good.
 
 ```sh
 startfs activity          # --json for scripts
+startfs top               # live, one screen, for the user's terminal; piped, one frame
 ```
 
 Figures are this machine's own, over the last minute (the header says how many seconds it has
