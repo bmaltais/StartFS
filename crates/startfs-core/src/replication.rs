@@ -779,8 +779,18 @@ impl Replicator {
             st.silent.entry(*t).or_insert(view.now);
             busy = true;
         }
+        // Waiting on members that are down and on nobody else, nothing can happen however often
+        // the chunk is looked at. Whatever changes that (one comes back, is taken for asleep or
+        // is given up for lost, an answer, another number of copies) makes it due again. Looking
+        // meanwhile cost a read of all metadata each tick the tree had changed.
+        let mut waits_on = (targets.iter())
+            .filter(|t| !(**t == view.me && held) && !track.holders.contains(*t))
+            .peekable();
+        let parked = waits_on.peek().is_some() && waits_on.all(|t| view.down.contains(t));
         // Everything asked is in flight: sleep until the first retry is due (an answer wakes it).
-        if blocked {
+        if parked {
+            track.wake = Nanos::MAX;
+        } else if blocked {
             track.wake = view.now.saturating_add(BLOCKED_WAIT.as_nanos() as u64);
         } else {
             track.wake = targets

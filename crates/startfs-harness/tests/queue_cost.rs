@@ -23,9 +23,11 @@ fn silent_peer(queued: usize) -> Cluster {
     c
 }
 
-/// The median wall time of a tick once the queue has had a few rounds to be looked at.
+/// The median wall time of a tick once the whole queue has been looked at.
 fn tick_cost(c: &Cluster) -> Duration {
-    for _ in 0..20 {
+    // The peer is taken for down some 15 s in; each chunk is then looked at once more, at
+    // most 1024 a round.
+    for _ in 0..80 {
         c.advance(Duration::from_millis(1100));
         c.tick();
     }

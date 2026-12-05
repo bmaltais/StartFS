@@ -2,6 +2,7 @@
 //! through FsOps and the control interface on a simulated cluster.
 
 use startfs_core::control::Shortfall;
+use startfs_core::daemon::IDLE_WAIT;
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::ops::*;
 use startfs_core::protocol::Message;
@@ -422,4 +423,38 @@ fn an_ask_is_not_repeated_while_its_answer_may_be_waiting_unhandled() {
         c.tick_one(0);
     }
     assert_eq!(pushes_between(&c, 0, 1, since), 1);
+}
+
+#[test]
+fn chunks_waiting_only_on_a_down_member_are_not_looked_at_again_until_it_is_back() {
+    // Three copies on three nodes: every chunk wants node 2.
+    let c = Cluster::with_filesystem(3, 3, "");
+    for _ in 0..4 {
+        c.advance(Duration::from_secs(10));
+        c.tick_except(2);
+    }
+    for i in 0..20u64 {
+        put(&c.fs(0), &format!("f{i}"), &noise(8 * 1024, i + 1));
+    }
+    for _ in 0..8 {
+        c.advance(Duration::from_secs(10));
+        c.tick_except(2);
+    }
+    assert!(!c.control(0).status().unwrap().unreplicated.is_empty());
+
+    // Nothing can happen to them, so the tick has no deadline to come back for: a chunk
+    // due again after a while would show as a shorter wait shortly before that.
+    c.tick_except(2);
+    c.advance(Duration::from_millis(900));
+    assert_eq!(c.idle_wait(0), IDLE_WAIT);
+    assert_eq!(c.idle_wait(1), IDLE_WAIT);
+
+    // It returns, and gets its copies.
+    for _ in 0..6 {
+        c.advance(Duration::from_secs(10));
+        c.sync();
+    }
+    let s = c.control(0).status().unwrap();
+    assert!(s.unreplicated.is_empty(), "{:?}", s.unreplicated);
+    assert_eq!(c.control(2).status().unwrap().usage.chunks, 20);
 }
