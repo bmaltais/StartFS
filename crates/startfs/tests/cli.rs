@@ -680,6 +680,45 @@ fn a_daemon_without_tailscale_installed_runs_on_loopback() {
 }
 
 #[test]
+fn top_off_a_terminal_prints_one_frame_and_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let daemon = start_daemon(data);
+    stdout(&startfs(
+        data,
+        &["create", "--name", "home", "--copies", "1"],
+    ));
+
+    let text = stdout(&startfs(data, &["top"]));
+    assert!(text.starts_with("home: SAFE"), "{text}");
+    for part in [
+        "MEMBER",
+        "(this node)",
+        "tick",
+        "queue",
+        "daemon",
+        "traffic",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains('\x1b'), "{text}");
+
+    for (args, message) in [
+        (&["top", "--interval", "0"][..], "not an interval"),
+        (&["top", "--interval"][..], "missing value"),
+        (&["top", "--json"][..], "--json"),
+    ] {
+        let out = startfs(data, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(err.contains(message), "{args:?}: {err}");
+    }
+
+    drop(daemon);
+    assert!(!startfs(data, &["top"]).status.success());
+}
+
+#[test]
 fn status_watch_refuses_what_it_cannot_draw() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();

@@ -542,6 +542,12 @@ structures hold, and the daemon's and machine's memory and CPU (from `/proc`; a 
 operating system does not give reads "unavailable"). `startfs status` adds a `busy:` line when
 the tick thread worked more than 80% of the minute. The figures are not sent to other members.
 
+`startfs top` keeps the main figures on one screen until Ctrl-C: the verdict, each member's
+traffic (averaged over the last minute) and sends in flight, the tick, the replication queue, the
+daemon's memory and CPU, pressure, and short histories of tick busy time, queue length and total
+traffic. It reads `activity` every second (`--interval SECONDS` changes that) and the costlier
+`status` every 10 seconds. Piped, it prints one frame and exits.
+
 ## Known limits and non-goals
 
 Limits found while validating v1 (details and numbers in `docs/validation.md`):

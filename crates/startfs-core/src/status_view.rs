@@ -30,13 +30,13 @@ fn pad(text: &str, width: usize, right: bool) -> String {
 /// What the text calls each member: its host without the domain, and without the port
 /// when all members share one. An IP address, or a name that would stand for two
 /// members, stays the full address.
-struct Names<'a> {
+pub(crate) struct Names<'a> {
     members: &'a [MemberStatus],
-    short: Vec<String>,
+    pub(crate) short: Vec<String>,
 }
 
 impl<'a> Names<'a> {
-    fn new(members: &'a [MemberStatus]) -> Self {
+    pub(crate) fn new(members: &'a [MemberStatus]) -> Self {
         let port = |a: &'a str| a.rsplit_once(':').map(|(_, p)| p);
         let shared_port = members
             .windows(2)
@@ -418,7 +418,7 @@ fn upgrade_lines(u: &crate::control::UpgradeStatus, names: &Names, verbose: bool
 }
 
 /// The first line: the verdict and what it comes from.
-fn headline(s: &Status, names: &Names, verdict: Verdict, fs: &FilesystemInfo) -> String {
+pub(crate) fn headline(s: &Status, names: &Names, verdict: Verdict, fs: &FilesystemInfo) -> String {
     let mut causes: Vec<String> = Vec::new();
     let away: Vec<&MemberStatus> = s
         .members
