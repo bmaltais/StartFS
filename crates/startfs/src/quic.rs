@@ -437,7 +437,11 @@ impl Transport for QuicTransport {
 
     fn inbox(&self) -> Option<Inbox> {
         let (messages, bytes) = self.shared.inbox.queued();
-        Some(Inbox { messages, bytes })
+        Some(Inbox {
+            messages,
+            bytes,
+            limit_bytes: Some(INBOX_BYTES as u64),
+        })
     }
 
     fn local(&self) -> NodeId {

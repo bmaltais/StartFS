@@ -15,6 +15,8 @@ pub struct NodeId(pub u32);
 pub struct Inbox {
     pub messages: u64,
     pub bytes: u64,
+    /// The most bytes it holds from all peers together; `None` when it has no bound.
+    pub limit_bytes: Option<u64>,
 }
 
 pub trait Transport: Send + Sync {

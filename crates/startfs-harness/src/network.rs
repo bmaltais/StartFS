@@ -356,7 +356,11 @@ impl Transport for SimTransport {
             .iter()
             .filter(|m| m.to == self.node && m.deliver_at <= now);
         let (messages, bytes) = waiting.fold((0, 0), |(n, b), m| (n + 1, b + m.msg.len() as u64));
-        Some(Inbox { messages, bytes })
+        Some(Inbox {
+            messages,
+            bytes,
+            limit_bytes: None,
+        })
     }
 
     fn oldest_waiting(&self) -> Option<Duration> {
