@@ -103,7 +103,8 @@ same code with a different membership scope.
     round; a look that takes 10 ms or more takes at most a twentieth of the time, and meanwhile a
     chunk the last look did not find in use is asked again after the next one rather than set
     aside, though `status` can leave it out of its counts until then; with directory copies every
-    change is looked at; collection reads the tree itself and never this), so a member back from away does not hand the others what they purged. If the member that ran
+    change is looked at; collection reads the tree itself and never this), so a member back from away does not hand the others what they purged, beyond what it sends
+    before its next look. If the member that ran
     the purge restarts or is away when the other returns, that member keeps its copies for the
     normal retention instead. A purge cannot be undone.
 
