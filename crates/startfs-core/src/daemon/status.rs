@@ -79,6 +79,27 @@ pub(super) fn usable_bytes(membership: &Membership) -> u64 {
 impl Daemon {
     /// This node's own replication state: what it gossips and contributes to `status`.
     pub(super) fn local_health(&self) -> Health {
+        let (unreplicated, repair) = self
+            .with_view(|v| {
+                (
+                    self.replicator.unreplicated(v),
+                    self.replicator.repair_progress(v),
+                )
+            })
+            .unwrap_or_default();
+        self.health_with(unreplicated, repair)
+    }
+
+    /// [`Self::local_health`] for a hello, which does not wait for a replication round that
+    /// holds the state: `None` then, and peers keep what they were last told.
+    pub(super) fn local_health_if_free(&self) -> Option<Health> {
+        let (unreplicated, repair) = self
+            .with_view(|v| self.replicator.report_if_free(v))
+            .unwrap_or(Some(Default::default()))?;
+        Some(self.health_with(unreplicated, repair))
+    }
+
+    fn health_with(&self, unreplicated: Vec<Shortfall>, repair: Option<Repair>) -> Health {
         let now = self.clock.now();
         let (members, me) = {
             let m = self.membership.lock().unwrap();
@@ -92,12 +113,8 @@ impl Daemon {
             seen,
             reports,
             slept,
-            unreplicated: self
-                .with_view(|v| self.replicator.unreplicated(v))
-                .unwrap_or_default(),
-            repair: self
-                .with_view(|v| self.replicator.repair_progress(v))
-                .flatten(),
+            unreplicated,
+            repair,
         }
     }
 
@@ -142,15 +159,17 @@ impl Daemon {
     /// This node's storage figures: what it answers peers that ask.
     pub(super) fn local_node_stats(&self) -> Result<NodeStats, Error> {
         let stats = self.fs.stats()?;
+        // Not held over the survey below: hellos wait for the member list.
+        let offer_bytes = self
+            .membership
+            .lock()
+            .unwrap()
+            .my_offer(self.config.offer_bytes);
         Ok(NodeStats {
             usage: Usage {
                 chunks: stats.chunks,
                 stored_bytes: stats.stored_bytes,
-                offer_bytes: self
-                    .membership
-                    .lock()
-                    .unwrap()
-                    .my_offer(self.config.offer_bytes),
+                offer_bytes,
             },
             efficiency: self.fs.efficiency()?,
             pending_gc_bytes: self.gc.lock().unwrap().last.pending_bytes,
@@ -217,6 +236,28 @@ impl Daemon {
         let rechecking = self
             .with_view(|v| self.replicator.rechecking(v))
             .unwrap_or(0);
+        // What reads all metadata, or waits for a replication round, comes before the member
+        // list is taken: hellos wait for that, and a node that sends none looks down.
+        // A failed survey should not hide the rest of the report.
+        let efficiency = self.fs.efficiency().unwrap_or_default();
+        let log = LogStatus {
+            entries: self.fs.log_len().unwrap_or(0),
+            objects: self.fs.object_count().unwrap_or(0),
+        };
+        let conflicts = self.fs.conflicts()?;
+        let staging = {
+            let s = self.fs.staging_stats()?;
+            Staging {
+                chunks: s.chunks,
+                bytes: s.stored_bytes,
+                waiting_on: if s.chunks > 0 {
+                    self.replicator.staged_waiting_on()
+                } else {
+                    None
+                },
+            }
+        };
+        let full = self.replicator.full_members();
         let membership = self.membership.lock().unwrap();
         let filesystem = membership.filesystem().cloned();
         let now = self.clock.now();
@@ -325,7 +366,6 @@ impl Daemon {
         } = health;
         let nodes = members.len() as u32;
         // Only members offering space, and with room left, can hold a copy.
-        let full = self.replicator.full_members();
         let storage_nodes = membership
             .members()
             .iter()
@@ -437,25 +477,13 @@ impl Daemon {
                 verdict,
                 filesystem,
                 node_state: NodeState::Online,
-                // A failed survey should not hide the rest of the report.
-                efficiency: self.fs.efficiency().unwrap_or_default(),
+                efficiency,
                 usage: Usage {
                     chunks: stats.chunks,
                     stored_bytes: stats.stored_bytes,
                     offer_bytes: membership.my_offer(self.config.offer_bytes),
                 },
-                staging: {
-                    let s = self.fs.staging_stats()?;
-                    Staging {
-                        chunks: s.chunks,
-                        bytes: s.stored_bytes,
-                        waiting_on: if s.chunks > 0 {
-                            self.replicator.staged_waiting_on()
-                        } else {
-                            None
-                        },
-                    }
-                },
+                staging,
                 cache: self.fs.cache_stats(),
                 kept_local: self.fs.kept_paths(),
                 members,
@@ -468,10 +496,7 @@ impl Daemon {
                 rechecking,
                 unheard,
                 stranded,
-                log: LogStatus {
-                    entries: self.fs.log_len().unwrap_or(0),
-                    objects: self.fs.object_count().unwrap_or(0),
-                },
+                log,
                 scrub: self.scrubber.status(
                     now,
                     Duration::from_secs(self.config.scrub_period_secs),
@@ -490,7 +515,7 @@ impl Daemon {
                     }
                 },
                 warnings,
-                conflicts: self.fs.conflicts()?,
+                conflicts,
                 tick_busy: self.tick_busy().filter(|(busy, _)| *busy > 0.8).map(
                     |(busy, avg_ms)| TickBusy {
                         percent: (busy * 100.0).round() as u32,

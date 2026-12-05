@@ -319,9 +319,9 @@ pub struct LocalFs {
     version_bytes: AtomicU64,
     /// Bumped by every write commit, so a view derived from the tree knows when it is stale.
     tree_generation: AtomicU64,
-    /// The chunks a file or kept version uses, and the tree generation they were worked
-    /// out at (see [`Self::refresh_used`]).
-    used: Mutex<(Option<u64>, std::collections::HashSet<ChunkId>)>,
+    /// The chunks a file or kept version uses, as last looked up (see
+    /// [`Self::refresh_used`]).
+    used: Mutex<gc::Used>,
     /// The filesystem's copies and the directories with their own (see [`wants`]).
     policy: Mutex<wants::Policy>,
     /// The paths this member keeps in its cache (see [`keep`]).
@@ -365,6 +365,8 @@ pub struct LocalFs {
     stale: AtomicBool,
     /// Objects read to bring the tree up to date with peers' entries.
     tree_reads: AtomicU64,
+    /// Run inside every look at all metadata. For tests.
+    survey_hook: Mutex<Option<SurveyHook>>,
     /// Chunks a write commit has stored and not yet made a file refer to, and the removal
     /// protocol that respects them.
     pins: pins::Pins,
@@ -437,7 +439,23 @@ fn remove_if_present(path: &Path) -> FsResult<()> {
 pub const PLAIN_DB: &str = "meta.redb";
 pub const SEALED_DB: &str = "meta.enc";
 
+/// What [`LocalFs::on_each_survey`] runs.
+type SurveyHook = Arc<dyn Fn() + Send + Sync>;
+
 impl LocalFs {
+    /// Run `hook` inside every look at all metadata from now on, with the locks that look
+    /// holds: how a test makes one slow, or acts while one is under way.
+    pub fn on_each_survey(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.survey_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    fn surveying(&self) {
+        let hook = self.survey_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     pub fn open(
         dir: &Path,
         config: NodeConfig,
@@ -462,7 +480,7 @@ impl LocalFs {
             usable_bytes: AtomicU64::new(0),
             version_bytes: AtomicU64::new(0),
             tree_generation: AtomicU64::new(0),
-            used: Mutex::new((None, std::collections::HashSet::new())),
+            used: Mutex::default(),
             policy: Mutex::default(),
             kept: Mutex::new(keep::Kept {
                 paths: Self::read_kept(dir),
@@ -493,6 +511,7 @@ impl LocalFs {
             batching: AtomicBool::new(false),
             stale: AtomicBool::new(false),
             tree_reads: AtomicU64::new(0),
+            survey_hook: Mutex::new(None),
             pins: pins::Pins::default(),
             lock: Mutex::new(()),
             hlc: Mutex::new(Hlc::ZERO),

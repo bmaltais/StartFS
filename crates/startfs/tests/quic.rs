@@ -711,3 +711,23 @@ fn one_dropped_link_does_not_set_the_two_nodes_redialing_each_other() {
         b.connects()
     );
 }
+
+#[test]
+fn the_age_of_the_oldest_message_not_yet_taken_is_told() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let to = a.resolve(&b.local_addr().to_string()).unwrap();
+    assert_eq!(b.oldest_waiting(), None);
+    a.send(to, raw(1, 16, 0));
+    a.send(to, raw(1, 16, 1));
+    let start = Instant::now();
+    while b.inbox().unwrap().messages < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10), "nothing arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(b.oldest_waiting().unwrap() >= Duration::from_millis(50));
+    assert!(b.recv().is_some() && b.recv().is_some());
+    assert_eq!(b.oldest_waiting(), None);
+}

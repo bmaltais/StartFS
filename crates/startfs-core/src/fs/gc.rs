@@ -14,7 +14,24 @@
 
 use super::*;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A look at all metadata that costs less than this is taken whenever the tree has changed.
+const CHEAP_LOOK: Duration = Duration::from_millis(10);
+
+/// A costlier one may take one part in this many of the time.
+const LOOK_SHARE: u32 = 20;
+
+/// The chunks in use as [`LocalFs::refresh_used`] last found them. Only replication and what
+/// it reports read this: nothing is removed on its word (collection reads the tree itself).
+#[derive(Default)]
+pub(super) struct Used {
+    /// The tree generation looked at; `None` before the first look.
+    generation: Option<u64>,
+    chunks: HashSet<ChunkId>,
+    /// The earliest the tree is looked at again.
+    next: Nanos,
+}
 
 /// What a collection pass found and did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -123,30 +140,60 @@ impl LocalFs {
 
     /// Work out again which chunks a file or kept version uses, if the tree has
     /// changed since. It reads every register, so the replicator does it at most
-    /// once a round, and only when it has held chunks to look at.
-    pub fn refresh_used(&self) {
+    /// once a round, only when it has held chunks to look at, and where that is slow
+    /// no more often than [`LOOK_SHARE`] allows. `None` when what is known now matches the
+    /// tree; otherwise it is older, and this is when the next look is due. Directories with
+    /// copies of their own decide what is handed off and dropped, so with them every change
+    /// is looked at.
+    pub fn refresh_used(&self) -> Option<Nanos> {
         let generation = self.tree_generation.load(Ordering::SeqCst);
-        let looked = self.used.lock().unwrap().0 == Some(generation)
+        let looked = self.used.lock().unwrap().generation == Some(generation)
             && self.wants.lock().unwrap().generation == Some(generation);
         if looked {
-            return;
+            return None;
         }
+        let begun = self.clock.now();
+        if !self.has_dir_copies() {
+            let used = self.used.lock().unwrap();
+            if used.generation.is_some() && begun < used.next {
+                return Some(used.next);
+            }
+        }
+        let mut cost = Duration::ZERO;
         let (now, window) = (self.clock.now(), self.window());
         let (default, dirs) = {
             let policy = self.policy.lock().unwrap();
             (policy.default, policy.dirs.clone())
         };
         let looked = self.run(false, |t| {
+            // Timed in here: waiting for the node lock is no cost of the look.
+            let started = Instant::now();
+            self.surveying();
             let mut used = tree_chunks(&t.inodes)?;
             used.extend(t.version_chunks(now, window, false)?.into_keys());
-            Ok((used, self.work_out_wants(t, &dirs)?))
+            let wants = self.work_out_wants(t, &dirs)?;
+            cost = started.elapsed();
+            Ok((used, wants))
         });
         match looked {
-            Ok((used, wants)) => {
-                *self.used.lock().unwrap() = (Some(generation), used);
+            Ok((chunks, wants)) => {
+                let wait = if cost < CHEAP_LOOK {
+                    Duration::ZERO
+                } else {
+                    cost * LOOK_SHARE
+                };
+                *self.used.lock().unwrap() = Used {
+                    generation: Some(generation),
+                    chunks,
+                    next: begun.saturating_add(wait.as_nanos() as u64),
+                };
                 self.keep_wants(generation, wants, default);
+                None
             }
-            Err(e) => eprintln!("startfs: cannot work out which chunks are in use: {e}"),
+            Err(e) => {
+                eprintln!("startfs: cannot work out which chunks are in use: {e}");
+                Some(begun)
+            }
         }
     }
 
@@ -155,7 +202,7 @@ impl LocalFs {
     /// Never, before the first look.
     pub fn is_unused(&self, id: &ChunkId) -> bool {
         let used = self.used.lock().unwrap();
-        used.0.is_some() && !used.1.contains(id)
+        used.generation.is_some() && !used.chunks.contains(id)
     }
 
     /// Remove from staging those of `ids` that no file in the visible tree or kept version
@@ -164,6 +211,7 @@ impl LocalFs {
     /// tree under the same lock, so a chunk that is about to be referenced is never taken for an orphan.
     pub fn drop_unreferenced(&self, ids: &[ChunkId]) -> FsResult<Vec<ChunkId>> {
         let orphans = self.run(true, |t| {
+            self.surveying();
             let mut referenced = tree_chunks(&t.inodes)?;
             referenced.extend(self.pins.held());
             let mut orphans: Vec<ChunkId> = ids

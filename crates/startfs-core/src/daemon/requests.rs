@@ -8,8 +8,12 @@ impl Daemon {
     /// Answer one control request. A failure becomes `Response::Error` with
     /// the error's display text, which is all the control wire format carries.
     pub fn handle_control_request(&self, req: Request) -> Response {
-        self.fs.flush_all_logged(true, 0);
-        self.fs.sync_logged();
+        // `activity` says nothing about data, so it neither commits nor syncs: it has to
+        // answer while a tick or a survey holds what those wait for.
+        if !matches!(req, Request::Activity) {
+            self.fs.flush_all_logged(true, 0);
+            self.fs.sync_logged();
+        }
         self.control_reply(req)
             .unwrap_or_else(|e| Response::Error(e.to_string()))
     }

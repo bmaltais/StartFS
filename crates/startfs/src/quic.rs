@@ -407,6 +407,10 @@ impl Transport for QuicTransport {
         self.shared.inbox.pop()
     }
 
+    fn oldest_waiting(&self) -> Option<Duration> {
+        self.shared.inbox.oldest_waiting()
+    }
+
     fn losses(&self, to: NodeId) -> u64 {
         self.shared
             .losses

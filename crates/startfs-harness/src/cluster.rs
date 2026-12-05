@@ -35,6 +35,11 @@ impl NodeFs {
         self.fs().expect("node is up").before_next_removal(hook);
     }
 
+    /// Run `hook` inside every look this node takes at all its metadata (until it restarts).
+    pub fn on_each_survey(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.fs().expect("node is up").on_each_survey(hook);
+    }
+
     fn fs(&self) -> FsResult<Arc<LocalFs>> {
         self.slot.lock().unwrap().clone().ok_or(FsError::NodeDown)
     }

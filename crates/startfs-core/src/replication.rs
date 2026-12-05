@@ -17,7 +17,7 @@ use crate::ops::Nanos;
 use crate::placement::{is_steward, place};
 use crate::protocol::{Message, Replica};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 /// How long to wait for a peer's answer before asking again.
@@ -145,6 +145,8 @@ struct Track {
     /// Nothing can happen to the chunk before this time unless a peer answers: every ask is in
     /// flight, so polling it sooner only costs time. Zero means due now.
     wake: Nanos,
+    /// A peer answered since the chunk was last worked on.
+    answer_waiting: bool,
 }
 
 /// What placement and trimming depend on.
@@ -250,19 +252,28 @@ fn standins_needed(
 }
 
 /// Whether a chunk held here is only waiting for peers to say who holds it: an ask went out
-/// less than a retry delay ago and has not been answered by a member that could. Such a chunk
-/// is being checked, not short of copies: a restart or a change of membership asks about many
-/// chunks at once and the answers take a while.
+/// and has not been answered by a member that could, less than a retry delay ago or so recently
+/// that this node has not yet handled what had arrived by then. Such a chunk is being checked,
+/// not short of copies: a restart or a change of membership asks about many chunks at once and
+/// the answers take a while, longer on a node that is behind with what arrives.
 fn awaiting(track: &Track, view: &View<'_>, silent: &HashMap<MemberId, Nanos>) -> bool {
+    let retry = RETRY.as_nanos() as u64;
     track.sent.iter().any(|(m, at)| {
+        let waited = view.now.saturating_sub(*at);
         // A peer silent for more than a couple of retries is not slow to answer, it is not
         // answering: the chunk is short of copies, not being checked.
-        retry_delay(silent, view, *m) <= RETRY.as_nanos() as u64
+        let in_time = waited < retry && retry_delay(silent, view, *m) <= retry;
+        // The same, as far as this node has read: its answer may be in the inbox.
+        let unread = waited < MAX_RETRY.as_nanos() as u64
+            && view.caught_up < at.saturating_add(retry)
+            && silent
+                .get(m)
+                .is_none_or(|since| view.caught_up.saturating_sub(*since) <= 2 * retry);
+        (in_time || unread)
             && !track.holders.contains(m)
             && !track.answered.contains(m)
             && !view.down.contains(m)
             && !view.lost.contains(m)
-            && view.now.saturating_sub(*at) < RETRY.as_nanos() as u64
     })
 }
 
@@ -436,7 +447,8 @@ impl Replicator {
             .filter(|(_, t)| t.sent.is_empty() && !t.settled)
             .map(|(id, _)| *id)
             .collect();
-        if unsent.is_empty() {
+        // Only a staged chunk can be dropped: with none, the look would be for nothing.
+        if unsent.is_empty() || self.fs.staging_stats().is_ok_and(|s| s.chunks == 0) {
             return;
         }
         let started = std::time::Instant::now();
@@ -506,6 +518,12 @@ impl Replicator {
     /// One round: do whatever is due. Returns whether anything was sent.
     pub fn poll(&self, view: &View<'_>, transport: &dyn Transport) -> bool {
         let mut busy = false;
+        // Directory copies are read off the tree. Every look at it is taken before the state is
+        // locked, or with it unlocked: it reads all metadata, and `activity`, hellos and
+        // status should not wait for that.
+        if self.fs.has_dir_copies() {
+            self.fs.refresh_used();
+        }
         let mut st = self.state.lock().unwrap();
         let epoch = Epoch {
             copies: view.copies,
@@ -523,9 +541,6 @@ impl Replicator {
             self.replan(&mut st, view, epoch);
         }
         self.track_staged(&mut st);
-        if self.fs.has_dir_copies() {
-            self.fs.refresh_used();
-        }
         self.track_changed_wants(&mut st);
         self.sweep_unreferenced(&mut st, view.now);
         // Earn this round's share of the repair rate (at most one second's worth).
@@ -536,43 +551,50 @@ impl Replicator {
         let cap = view.repair_rate.min(i64::MAX as u64) as i64;
         st.allowance = st.allowance.saturating_add(earned).min(cap);
         st.allowance_at = Some(view.now);
-        // The least replicated chunks first, so the most at risk are made safe first.
+        // Chunks with an answer to act on first: a chunk leaves the queue, and frees the peer
+        // to be asked about another, only when it is worked on, and on a long queue more than
+        // a round's worth of chunks still wait to be asked about. Of the rest, the least
+        // replicated first, so the most at risk are made safe first, and among equals the one
+        // that has waited longest, so each gets its turn.
         // Chunks that are settled have nothing left to do until placement changes, and chunks
         // waiting for answers have nothing to do until a retry is due or an answer arrives.
-        // A placement change makes every chunk due at once: work only the most at risk of them
-        // each round, so one round stays short and the rest follow over the next ones.
+        // A placement change makes every chunk due at once: work only a batch of them each
+        // round, so one round stays short and the rest follow over the next ones.
         // One pass over the tracks collects what is due and how many asks each peer has
         // unanswered; no disk is touched for chunks that are not visited.
-        let mut due: Vec<(usize, ChunkId)> = Vec::new();
+        let mut due: Vec<((bool, usize, Nanos), ChunkId)> = Vec::new();
         let mut asks: HashMap<MemberId, u64> = HashMap::new();
         for (id, t) in st.tracks.iter().filter(|(_, t)| !t.settled) {
             for m in t.sent.keys() {
                 *asks.entry(*m).or_default() += 1;
             }
             if t.wake <= view.now {
-                due.push((t.holders.len(), *id));
+                due.push(((!t.answer_waiting, t.holders.len(), t.wake), *id));
             }
         }
         st.asks = asks;
         if due.len() > POLL_BATCH {
-            due.select_nth_unstable_by_key(POLL_BATCH, |(known, _)| *known);
+            due.select_nth_unstable_by_key(POLL_BATCH, |(order, _)| *order);
             due.truncate(POLL_BATCH);
         }
-        // Of the chunks taken, the least replicated first (counting a copy held here).
-        for entry in &mut due {
-            entry.0 += usize::from(self.fs.has_replica(&entry.1));
+        // Of the chunks taken, a copy held here counts among the replicas.
+        for ((_, replicas, _), id) in &mut due {
+            *replicas += usize::from(self.fs.has_replica(id));
         }
-        due.sort_unstable_by_key(|(replicas, _)| *replicas);
-        // Repair copies only what a file or kept version uses: know that afresh first.
+        due.sort_unstable_by_key(|(order, _)| *order);
+        // Repair copies only what a file or kept version uses: know that first.
+        let mut look_due = None;
         if due.iter().any(|(_, id)| !self.fs.has_staged(id)) {
-            self.fs.refresh_used();
+            drop(st);
+            look_due = self.fs.refresh_used();
+            st = self.state.lock().unwrap();
         }
         let started = std::time::Instant::now();
         for (_, id) in due {
             if started.elapsed() > WORK_BUDGET {
                 break;
             }
-            busy |= self.work(&mut st, view, transport, &id);
+            busy |= self.work(&mut st, view, transport, &id, look_due);
         }
         drop(st);
         busy | self.poll_heal(view, transport)
@@ -601,17 +623,21 @@ impl Replicator {
         tracks.into_iter().chain(heals).min()
     }
 
+    /// Do what is due for one chunk. `look_due` is when the tree will next be looked at, if
+    /// what is known of the chunks in use is older than the tree.
     fn work(
         &self,
         st: &mut State,
         view: &View<'_>,
         transport: &dyn Transport,
         id: &ChunkId,
+        look_due: Option<Nanos>,
     ) -> bool {
         let mut busy = false;
-        if st.tracks[id].settled {
+        let Some(track) = st.tracks.get_mut(id).filter(|t| !t.settled) else {
             return false;
-        }
+        };
+        track.answer_waiting = false;
         let staged = self.fs.has_staged(id);
         if !staged && !self.fs.has_replica(id) {
             st.tracks.remove(id);
@@ -619,9 +645,13 @@ impl Replicator {
         }
         // Nothing uses it, so it is not copied anywhere: a member back from away would
         // otherwise hand the others what a purge freed. Looked at again in a while, in
-        // case a file comes to use it.
+        // case a file comes to use it; after the next look at the tree if the last one is old,
+        // since the chunk may have come into use since.
         if !staged && self.fs.is_unused(id) {
-            st.tracks.get_mut(id).expect("tracked").wake = view.now.saturating_add(UNUSED_RECHECK);
+            st.tracks.get_mut(id).expect("tracked").wake = match look_due {
+                None => view.now.saturating_add(UNUSED_RECHECK),
+                Some(next) => next.max(view.now.saturating_add(BLOCKED_WAIT.as_nanos() as u64)),
+            };
             return false;
         }
         // A chunk written here and not yet offered to anyone waits out the hold, before it is
@@ -721,11 +751,6 @@ impl Replicator {
                 continue;
             }
             if !due {
-                let late = track
-                    .sent
-                    .get(t)
-                    .is_some_and(|at| view.now.saturating_sub(*at) >= retry);
-                blocked |= late;
                 continue;
             }
             if st.asks.get(t).copied().unwrap_or(0) >= ASKS_IN_FLIGHT && !track.sent.contains_key(t)
@@ -799,7 +824,16 @@ impl Replicator {
                 .filter_map(|t| {
                     let at = track.sent.get(t)?;
                     let retry = retry_delay(&st.silent, view, *t);
-                    let ask = at.saturating_add(retry);
+                    let mut ask = at.saturating_add(retry);
+                    // Late, but its answer may still be in the inbox: due once this node has
+                    // read that far, which takes about as long as it is behind now.
+                    if ask <= view.now && view.caught_up < ask {
+                        ask = view
+                            .now
+                            .saturating_add(ask - view.caught_up)
+                            .min(at.saturating_add(MAX_RETRY.as_nanos() as u64))
+                            .max(view.now.saturating_add(BLOCKED_WAIT.as_nanos() as u64));
+                    }
                     // Bytes already pushed are not pushed again before their own, longer, wait.
                     Some(match track.pushed.get(t) {
                         Some(p) if track.missing.contains(t) => {
@@ -869,6 +903,7 @@ impl Replicator {
         };
         track.heard = true;
         track.wake = 0;
+        track.answer_waiting = true;
         match standing {
             Replica::Stored => {
                 track.pushed.remove(&member);
@@ -920,7 +955,23 @@ impl Replicator {
 
     /// Chunks held here that this node must re-replicate, by how safe they are.
     pub fn repair_progress(&self, view: &View<'_>) -> Option<Repair> {
-        let st = self.state.lock().unwrap();
+        self.repair_in(&self.state.lock().unwrap(), view)
+    }
+
+    /// [`Self::unreplicated`] and [`Self::repair_progress`] for a caller that must not wait:
+    /// `None` while a round holds the state. A hello is such a caller: peers take a node that
+    /// sends none for down.
+    pub fn report_if_free(&self, view: &View<'_>) -> Option<(Vec<Shortfall>, Option<Repair>)> {
+        let mut st = match self.state.try_lock() {
+            Ok(st) => st,
+            Err(TryLockError::WouldBlock) => return None,
+            Err(TryLockError::Poisoned(e)) => panic!("replicator state: {e}"),
+        };
+        let unreplicated = self.unreplicated_in(&mut st, view);
+        Some((unreplicated, self.repair_in(&st, view)))
+    }
+
+    fn repair_in(&self, st: &State, view: &View<'_>) -> Option<Repair> {
         let mut progress = Repair {
             at_risk: 0,
             degraded: 0,
@@ -979,8 +1030,11 @@ impl Replicator {
     /// counted by their copies. Each chunk is counted by one member (once its
     /// holders agree who), so the counts of all members add up.
     pub fn unreplicated(&self, view: &View<'_>) -> Vec<Shortfall> {
-        let mut st = self.state.lock().unwrap();
-        self.track_staged(&mut st);
+        self.unreplicated_in(&mut self.state.lock().unwrap(), view)
+    }
+
+    fn unreplicated_in(&self, st: &mut State, view: &View<'_>) -> Vec<Shortfall> {
+        self.track_staged(st);
         let mut by_copies: BTreeMap<u32, u32> = BTreeMap::new();
         for (id, t) in &st.tracks {
             let held = self.fs.has_replica(id);

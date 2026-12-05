@@ -85,7 +85,13 @@ impl Drop for FetchBudget {
 /// A tick handles peer messages until this much time has passed, then moves on to its other
 /// work: a count cannot tell a cheap acknowledgement from a chunk to hash and store (about
 /// 0.7 ms), so a count was too small for acks (the inbox only grew) and too loose for chunks.
+/// This is the least it takes: see [`DRAIN_SHARE`].
 const DRAIN_BUDGET: Duration = Duration::from_millis(20);
+/// Where the rest of a tick is long, receiving gets one part for every this many of it, so a
+/// node whose ticks take seconds does not take a few milliseconds' worth of messages in each.
+const DRAIN_SHARE: u32 = 2;
+/// The longest a tick spends receiving, however long the rest of it takes.
+const DRAIN_BUDGET_MAX: Duration = Duration::from_millis(500);
 /// The fewest messages a tick handles however long each takes, so it always makes progress.
 const DRAIN_MIN: usize = 16;
 /// The most a tick handles, so the entries it batches stay bounded when every message is cheap.
@@ -166,8 +172,10 @@ pub struct Daemon {
     behind: Mutex<HashSet<MemberId>>,
     /// When the last tick began.
     last_tick: Mutex<Option<Nanos>>,
-    /// When a tick last took everything that had arrived off the transport.
+    /// Everything that had arrived by this time has been handled.
     caught_up: Mutex<Nanos>,
+    /// Real time the last tick spent on other than taking messages off the transport.
+    rest_of_tick: Mutex<Duration>,
     /// Storage figures peers sent in answer to the query in flight.
     stats_replies: Mutex<HashMap<NodeId, NodeStats>>,
     last_gc: Mutex<Option<Nanos>>,
@@ -333,6 +341,7 @@ impl Daemon {
                 behind: Mutex::new(HashSet::new()),
                 last_tick: Mutex::new(None),
                 caught_up: Mutex::new(0),
+                rest_of_tick: Mutex::new(Duration::ZERO),
                 stats_replies: Mutex::new(HashMap::new()),
                 last_gc: Mutex::new(None),
                 gc: Mutex::new(GcProgress::default()),
@@ -413,6 +422,9 @@ impl Daemon {
         let Some(transport) = self.transport() else {
             return false;
         };
+        let tick_started = Instant::now();
+        let drain_budget = (*self.rest_of_tick.lock().unwrap() / DRAIN_SHARE)
+            .clamp(DRAIN_BUDGET, DRAIN_BUDGET_MAX);
         // Marked first: a hello sent from this tick is from a node that is working.
         *self.last_tick.lock().unwrap() = Some(self.clock.now());
         let mut busy = false;
@@ -455,7 +467,7 @@ impl Daemon {
         let mut received = false;
         let drain_started = Instant::now();
         for handled in 0..DRAIN_MAX {
-            if handled >= DRAIN_MIN && drain_started.elapsed() >= DRAIN_BUDGET {
+            if handled >= DRAIN_MIN && drain_started.elapsed() >= drain_budget {
                 break;
             }
             let Some((from, raw)) = transport.recv() else {
@@ -497,8 +509,10 @@ impl Daemon {
                 }
             }
         }
+        let drained = drain_started.elapsed();
         self.ack_pushes(&*transport, &mut pushes);
         self.handle_peer_entries(entries.into_iter().collect());
+        self.note_caught_up(&*transport);
         if let Err(e) = self.fs.end_batch() {
             eprintln!("startfs: cannot rebuild the tree: {e}");
         }
@@ -531,8 +545,21 @@ impl Daemon {
             busy |= self.scrub();
         }
         self.release_freed_memory();
+        *self.rest_of_tick.lock().unwrap() = tick_started.elapsed().saturating_sub(drained);
         timer.finish();
         busy
+    }
+
+    /// A node that is always behind never finds its inbox empty: what had arrived before the
+    /// oldest message still waiting has been handled all the same. Without this every ask
+    /// waited out the longest delay, and was then sent again.
+    fn note_caught_up(&self, transport: &dyn Transport) {
+        let now = self.clock.now();
+        if let Some(age) = transport.oldest_waiting() {
+            let upto = now.saturating_sub(age.as_nanos() as Nanos);
+            let mut caught_up = self.caught_up.lock().unwrap();
+            *caught_up = (*caught_up).max(upto);
+        }
     }
 
     /// How long the tick may sleep after a round that found nothing to do. Short while this
@@ -598,7 +625,9 @@ impl Daemon {
             let members_msg = Message::Members(members).encode();
             let tokens_msg = Message::Tokens(tokens).encode();
             let wraps_msg = (!wraps.is_empty()).then(|| Message::KeyWraps(wraps).encode());
-            let health_msg = Message::Health(self.local_health()).encode();
+            let health_msg = self
+                .local_health_if_free()
+                .map(|h| Message::Health(h).encode());
             let upgrade_msg = Message::Upgrade(self.upgrade_gossip()).encode();
             let copies_msg = self
                 .membership
@@ -638,7 +667,9 @@ impl Daemon {
                 if let Some(msg) = &wraps_msg {
                     transport.send(*p, msg.clone());
                 }
-                transport.send(*p, health_msg.clone());
+                if let Some(msg) = &health_msg {
+                    transport.send(*p, msg.clone());
+                }
                 transport.send(*p, upgrade_msg.clone());
             }
             return !peers.is_empty();
@@ -813,6 +844,9 @@ impl Daemon {
         let heard = self.liveness.heard_by_member(&members);
         let mut behind = self.behind.lock().unwrap().clone();
         behind.extend(&paused);
+        // Taken here: a lock taken inside the literal below would be held while `f` runs, and
+        // `f` is a whole replication round that hellos must not wait for.
+        let caught_up = *self.caught_up.lock().unwrap();
         Some(f(&View {
             behind: &behind,
             me,
@@ -823,7 +857,7 @@ impl Daemon {
             sleeping: &sleeping,
             kept: &kept,
             heard: &heard,
-            caught_up: *self.caught_up.lock().unwrap(),
+            caught_up,
             offer,
             repair_rate: self.config.repair_bytes_per_sec,
             hold: if self.fs.staging_pressed() {

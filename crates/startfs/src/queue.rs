@@ -40,8 +40,11 @@ const STALL_ADMIT: Duration = Duration::from_secs(1);
 /// One peer's metadata (`false`) or bulk (`true`) messages. Each lane is first in, first out.
 type Key = (NodeId, bool);
 
+/// A message and when it arrived (or the one it replaced in line did).
+type Waiting = (Instant, Vec<u8>);
+
 struct Lane {
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Waiting>,
     /// Messages and bytes admitted and not yet taken: queued, or still being read.
     held: usize,
     held_bytes: usize,
@@ -151,7 +154,7 @@ impl Inbox {
         });
         let key = *after.or_else(|| s.lanes.iter().find(ready))?.0;
         let lane = s.lanes.get_mut(&key).expect("found above");
-        let body = lane.queue.pop_front().expect("found ready");
+        let (_, body) = lane.queue.pop_front().expect("found ready");
         lane.held -= 1;
         lane.held_bytes -= body.len();
         s.held -= 1;
@@ -162,6 +165,16 @@ impl Inbox {
         Some((key.0, body))
     }
 
+    /// How long the message that has waited longest has been waiting.
+    pub(crate) fn oldest_waiting(&self) -> Option<Duration> {
+        let s = self.state.lock().unwrap();
+        s.lanes
+            .values()
+            .filter_map(|lane| lane.queue.front())
+            .map(|(arrived, _)| arrived.elapsed())
+            .max()
+    }
+
     /// Messages and bytes waiting to be taken.
     pub(crate) fn queued(&self) -> (u64, u64) {
         let s = self.state.lock().unwrap();
@@ -170,10 +183,10 @@ impl Inbox {
 }
 
 /// Where the message of a superseded `kind` waits in `queue`.
-fn position(queue: &VecDeque<Vec<u8>>, kind: u8) -> Option<usize> {
+fn position(queue: &VecDeque<Waiting>, kind: u8) -> Option<usize> {
     queue
         .iter()
-        .position(|m| Message::superseded_kind(m) == Some(kind))
+        .position(|(_, m)| Message::superseded_kind(m) == Some(kind))
 }
 
 impl Slot {
@@ -194,12 +207,12 @@ impl Slot {
         s.queued += 1;
         s.queued_bytes += body.len() as u64;
         let Some(at) = old else {
-            lane.queue.push_back(body);
+            lane.queue.push_back((Instant::now(), body));
             return;
         };
         // The newest takes the older one's place in line, so gossip repeated faster than the
         // daemon takes it still gets its turn.
-        let old = std::mem::replace(&mut lane.queue[at], body).len();
+        let old = std::mem::replace(&mut lane.queue[at].1, body).len();
         lane.held -= 1;
         lane.held_bytes -= old;
         s.held -= 1;

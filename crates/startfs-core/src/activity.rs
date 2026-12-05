@@ -484,6 +484,10 @@ impl Transport for CountingTransport {
         self.inner.backlog(to)
     }
 
+    fn oldest_waiting(&self) -> Option<Duration> {
+        self.inner.oldest_waiting()
+    }
+
     fn queued(&self, to: NodeId) -> u64 {
         self.inner.queued(to)
     }
