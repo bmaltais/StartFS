@@ -20,11 +20,13 @@ impl Daemon {
         }
     }
 
-    /// Act on one message a peer sent.
+    /// Act on one message a peer sent over `connection`
+    /// ([`Transport::recv_on_connection`]).
     pub(super) fn handle_peer_message(
         &self,
         transport: &dyn Transport,
         from: NodeId,
+        connection: u64,
         msg: Message,
     ) {
         // Replies acknowledge chunks and expose this node's own entries: make them durable
@@ -150,7 +152,7 @@ impl Daemon {
             Message::UpgradeNotice(notice) => self.on_upgrade_notice(from, notice),
             msg @ (Message::Hello(_) | Message::Entries(_) | Message::StateChunk(_)) => {
                 if let Some(s) = self.syncer.lock().unwrap().as_mut() {
-                    s.handle(from, msg);
+                    s.handle(from, connection, msg);
                 }
             }
         }

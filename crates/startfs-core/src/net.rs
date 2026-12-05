@@ -21,7 +21,16 @@ pub trait Transport: Send + Sync {
     /// Fire-and-forget; delivery is best effort.
     fn send(&self, to: NodeId, msg: Vec<u8>);
     /// Next message that has arrived, if any.
-    fn recv(&self) -> Option<(NodeId, Vec<u8>)>;
+    fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
+        self.recv_on_connection().map(|(from, _, msg)| (from, msg))
+    }
+    /// [`recv`](Self::recv), with a number for the connection the message came over. Of a
+    /// peer's log entries and state, those given with one number arrive in the order sent
+    /// with none missing between them, except what the peer dropped before sending, which
+    /// its [`losses`](Self::losses) count. Whatever may have been lost on the way is
+    /// followed by another number. Required, so no transport leaves a receiver of state
+    /// taking a broken run of chunks for a whole one.
+    fn recv_on_connection(&self) -> Option<(NodeId, u64, Vec<u8>)>;
     /// This node's own endpoint.
     fn local(&self) -> NodeId;
     /// The endpoint listening at a `host:port` address from a join token.

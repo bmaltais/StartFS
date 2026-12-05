@@ -29,7 +29,7 @@ The sender's whole merge state, sent in bounded pieces to a member whose missing
 _Avoid_: Snapshot, full sync
 
 **State chunk**:
-One bounded piece of a state transfer.
+One bounded piece of a state transfer. The first, empty, is the transfer's _opening_.
 
 **State turn**:
 How long a member leaves a receiver that needs state to each member with a lower id that can serve it, before it starts a state transfer too.

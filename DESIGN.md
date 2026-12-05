@@ -224,11 +224,22 @@ same code with a different membership scope.
   commits a chunk that changes nothing not at all.
 - **What a crash or a loss may take:** the chunks before the last are committed lazily. Invariant:
   the frontier takes a pin only in a commit that has what every chunk said, or follows the commits
-  that have. So the first chunk of a pin is committed durably with the pin recorded (`transfers`
-  table), and after a restart the last chunk of a recorded pin is refused once; the sender then
-  sends the whole state again. A chunk that fails to apply does the same. The receiver cannot see a
-  chunk lost on the way, so a sender drops its transfer as soon as the transport reports a loss
-  (a member on an earlier release carries on until the receiver's next `Hello`). Superseded-version bookkeeping and tombstones are only purged
+  that have. A chunk does not say what came before it, and a sender can learn of a loss too late
+  (on QUIC, only when it takes its next message) or, on release 1.18.5, carry on regardless, so
+  the receiver judges alone. The transport numbers the connection each message came over, and
+  metadata given under one number has no gap. The transfer whose chunk is the first taken from a
+  peer, or the first over a new connection to it, may be missing chunks, from its start for all
+  the receiver knows, unless its opening follows on that connection: a sender starts each
+  transfer with a chunk of nothing (no other chunk but the last is empty), which changes no
+  message's shape. A transfer in doubt, or with a chunk that failed to apply, has its last chunk
+  refused, once. The sender then sends the whole state again (after at most 60 s, `STALL`),
+  which is taken if the connection held. A restart forgets what was taken, so the same doubt
+  covers what an earlier run began. So a catch-up over a link that holds takes one transfer, and
+  one from a 1.18.5 member, which sends no opening, takes two, the second writing nothing.
+  A sender also drops its transfer as soon as the transport reports a loss. One loss is
+  invisible to the receiver: a chunk the sender's full queue drops while the connection lives,
+  which a 1.18.5 sender sends past. That takes a single object of about 15 MiB.
+  Superseded-version bookkeeping and tombstones are only purged
   when every member, lost ones included, has reported the same frontier; a member that is gone for good has to be
   removed to unblock that. A node offline longer than the retention period is not otherwise
   special: its state joins in like any other.

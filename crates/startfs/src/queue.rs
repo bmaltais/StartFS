@@ -40,8 +40,9 @@ const STALL_ADMIT: Duration = Duration::from_secs(1);
 /// One peer's metadata (`false`) or bulk (`true`) messages. Each lane is first in, first out.
 type Key = (NodeId, bool);
 
-/// A message and when it arrived (or the one it replaced in line did).
-type Waiting = (Instant, Vec<u8>);
+/// A message, the number of the connection it came over, and when it arrived (or the one it
+/// replaced in line did).
+type Waiting = (Instant, u64, Vec<u8>);
 
 struct Lane {
     queue: VecDeque<Waiting>,
@@ -143,8 +144,8 @@ impl Inbox {
         }
     }
 
-    /// The next message, one lane after another.
-    pub(crate) fn pop(&self) -> Option<(NodeId, Vec<u8>)> {
+    /// The next message and its connection's number, one lane after another.
+    pub(crate) fn pop(&self) -> Option<(NodeId, u64, Vec<u8>)> {
         let mut s = self.state.lock().unwrap();
         let ready = |(_, lane): &(&Key, &Lane)| !lane.queue.is_empty();
         let after = s.last.and_then(|last| {
@@ -154,7 +155,7 @@ impl Inbox {
         });
         let key = *after.or_else(|| s.lanes.iter().find(ready))?.0;
         let lane = s.lanes.get_mut(&key).expect("found above");
-        let (_, body) = lane.queue.pop_front().expect("found ready");
+        let (_, connection, body) = lane.queue.pop_front().expect("found ready");
         lane.held -= 1;
         lane.held_bytes -= body.len();
         s.held -= 1;
@@ -162,7 +163,7 @@ impl Inbox {
         s.queued -= 1;
         s.queued_bytes -= body.len() as u64;
         s.last = Some(key);
-        Some((key.0, body))
+        Some((key.0, connection, body))
     }
 
     /// How long the message that has waited longest has been waiting.
@@ -171,7 +172,7 @@ impl Inbox {
         s.lanes
             .values()
             .filter_map(|lane| lane.queue.front())
-            .map(|(arrived, _)| arrived.elapsed())
+            .map(|(arrived, ..)| arrived.elapsed())
             .max()
     }
 
@@ -186,7 +187,7 @@ impl Inbox {
 fn position(queue: &VecDeque<Waiting>, kind: u8) -> Option<usize> {
     queue
         .iter()
-        .position(|(_, m)| Message::superseded_kind(m) == Some(kind))
+        .position(|(.., m)| Message::superseded_kind(m) == Some(kind))
 }
 
 impl Slot {
@@ -196,8 +197,9 @@ impl Slot {
         s.lanes.get_mut(&self.key).expect("admitted").moved_at = Instant::now();
     }
 
-    /// Queue the message this room was held for; `body` is as long as was asked for.
-    pub(crate) fn fill(mut self, body: Vec<u8>) {
+    /// Queue the message this room was held for, which came over `connection`; `body` is as
+    /// long as was asked for.
+    pub(crate) fn fill(mut self, connection: u64, body: Vec<u8>) {
         debug_assert_eq!(body.len(), self.len);
         let mut s = self.inbox.state.lock().unwrap();
         self.filled = true;
@@ -207,12 +209,13 @@ impl Slot {
         s.queued += 1;
         s.queued_bytes += body.len() as u64;
         let Some(at) = old else {
-            lane.queue.push_back((Instant::now(), body));
+            lane.queue.push_back((Instant::now(), connection, body));
             return;
         };
         // The newest takes the older one's place in line, so gossip repeated faster than the
         // daemon takes it still gets its turn.
-        let old = std::mem::replace(&mut lane.queue[at].1, body).len();
+        lane.queue[at].1 = connection;
+        let old = std::mem::replace(&mut lane.queue[at].2, body).len();
         lane.held -= 1;
         lane.held_bytes -= old;
         s.held -= 1;

@@ -252,6 +252,114 @@ fn a_transfer_that_lost_a_chunk_on_the_way_is_not_completed() {
     catches_up_without_overclaiming(&c, from);
 }
 
+/// Lose what is on its way from node 0 to node 2 without node 0 learning of it.
+fn lose_unnoticed(c: &Cluster) {
+    c.network().break_link(NodeId(0), NodeId(2));
+}
+
+#[test]
+fn a_transfer_that_lost_a_chunk_its_sender_never_heard_of_is_not_completed() {
+    let c = in_the_middle_of_a_transfer();
+    let from = c.network().traffic().len();
+    c.tick_one(0);
+    lose_unnoticed(&c);
+    catches_up_without_overclaiming(&c, from);
+}
+
+#[test]
+fn a_transfer_that_lost_its_start_is_not_completed() {
+    let c = gone_for_long(3, "", 0, everything_changes);
+    c.network().heal();
+    let from = c.network().traffic().len();
+    for _ in 0..200 {
+        c.advance(secs(1));
+        c.tick_one(2);
+        c.tick_one(0);
+        if state_chunks_to(&c, 2) > 0 {
+            break;
+        }
+    }
+    // The opening and the first chunk: nothing of the start arrives.
+    assert_eq!(state_chunks_to(&c, 2), 2, "the transfer never started");
+    lose_unnoticed(&c);
+    catches_up_without_overclaiming(&c, from);
+}
+
+/// The transfers node 0 has sent to its end.
+fn transfers_ended(c: &Cluster) -> usize {
+    c.network()
+        .traffic()
+        .iter()
+        .filter(|(from, to, raw)| {
+            *from == NodeId(0)
+                && *to == NodeId(2)
+                && matches!(Message::decode(raw), Ok(Message::StateChunk(chunk)) if chunk.last)
+        })
+        .count()
+}
+
+#[test]
+fn a_transfer_over_a_link_that_holds_is_taken_the_first_time() {
+    let c = gone_for_long(3, "", 0, everything_changes);
+    c.network().heal();
+    let from = c.network().traffic().len();
+    catches_up_without_overclaiming(&c, from);
+    assert_eq!(transfers_ended(&c), 1);
+}
+
+/// The receiver cannot tell such a transfer from one that lost its start.
+#[test]
+fn a_transfer_from_a_member_that_sends_no_opening_is_taken_the_second_time() {
+    let c = gone_for_long(3, "", 0, everything_changes);
+    c.network().send_no_openings(NodeId(0));
+    c.network().heal();
+    let from = c.network().traffic().len();
+    catches_up_without_overclaiming(&c, from);
+    assert_eq!(transfers_ended(&c), 2);
+}
+
+/// A link that keeps breaking with chunks on it: nothing is claimed that is not held, and
+/// the transfer ends as long as a connection now and then lasts: for one transfer, or for
+/// two from a member that sends no opening.
+#[test]
+fn a_transfer_over_a_link_that_keeps_breaking_still_ends() {
+    for (openings, lasting) in [(true, 70), (false, 200)] {
+        let c = gone_for_long(3, "", 0, everything_changes);
+        if !openings {
+            c.network().send_no_openings(NodeId(0));
+        }
+        c.network().heal();
+        let from = c.network().traffic().len();
+        let all = claims(&c, 0, 0);
+        let mut breaks = 0;
+        let mut since = 0;
+        for round in 0.. {
+            let held = listing(&c, 2).len();
+            let claimed = claims(&c, 2, from);
+            assert!(
+                claimed < all || held == 300,
+                "claims {claimed} of {all} entries while showing {held} of 300 files"
+            );
+            if claimed >= all && held == 300 {
+                break;
+            }
+            assert!(round < 2000, "not caught up after {breaks} breaks");
+            c.advance(secs(1));
+            c.tick_one(0);
+            // Too often at first for any transfer, then less often, but never for good.
+            since += 1;
+            if since == if round < 200 { 17 } else { lasting } {
+                lose_unnoticed(&c);
+                breaks += 1;
+                since = 0;
+            }
+            c.tick_one(2);
+        }
+        println!("openings {openings}: caught up after {breaks} breaks");
+        assert!(breaks >= 11, "only {breaks} breaks");
+    }
+}
+
 #[test]
 fn another_member_sends_its_state_when_the_one_whose_turn_it_is_cannot() {
     let c = gone_for_long(3, "", 0, everything_changes);

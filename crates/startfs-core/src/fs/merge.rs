@@ -160,16 +160,6 @@ pub enum CatchUp {
     },
 }
 
-/// What this node remembers of the state transfers it is taking in, by encoded pin.
-#[derive(Default)]
-pub(super) struct Transfers {
-    /// Recorded in [`TRANSFERS`] by this run.
-    recorded: HashSet<Vec<u8>>,
-    /// Some of what their chunks said may be missing here: an earlier run took some of
-    /// them, or one failed to apply. Their last chunk does not move this node on.
-    pub(super) suspect: HashSet<Vec<u8>>,
-}
-
 /// An unresolved conflict copy, as shown by `status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictCopy {
@@ -848,81 +838,36 @@ impl LocalFs {
         })
     }
 
-    /// Join a chunk of a peer's merge state into ours. With the last chunk,
-    /// carry on from where the peer's log stood. Returns whether this moved
-    /// us forward. Earlier chunks leave our frontier alone, so a transfer that
-    /// breaks off never claims history we do not hold.
+    /// Join a chunk of a peer's merge state into ours. With the last chunk of a transfer
+    /// taken `whole`, carry on from where the peer's log stood. Returns whether this moved
+    /// us forward. Anything else leaves our frontier alone, so a transfer that breaks off
+    /// never claims history we do not hold.
     ///
     /// Invariant: our frontier takes a transfer's pin only in a commit that has
     /// everything its chunks said, or follows the commits that have. The chunks
-    /// before the last are committed lazily, so a crash can lose them while the
-    /// sender carries on. So the first chunk of a pin is committed durably, with
-    /// the pin recorded, and the last chunk of a pin that an earlier run recorded
-    /// does not move us on. That is refused once: the sender has then finished,
-    /// and what it sends next for the pin starts from the first object.
+    /// before the last are committed lazily, so a crash can lose them while the sender
+    /// carries on: the caller does not take for `whole` what an earlier run began.
     ///
     /// Only rows that change are written: a member back after a long absence holds
     /// most of what it is sent, several times over when several members send.
-    pub fn apply_state_chunk(&self, chunk: &StateChunk) -> FsResult<bool> {
+    pub fn apply_state_chunk(&self, chunk: &StateChunk, whole: bool) -> FsResult<bool> {
         // We hold every entry this state was made of, durably, and a durable frontier
         // never goes back: nothing of the transfer is news, now or after a crash.
         if covers(&self.durable_frontier(), &chunk.pin.frontier) {
             return Ok(false);
         }
-        let pin = enc(&chunk.pin);
-        let (first, suspect) = {
-            let t = self.transfers.lock().unwrap();
-            (!t.recorded.contains(&pin), t.suspect.contains(&pin))
-        };
-        let durability = if first || chunk.last {
+        let durability = if chunk.last {
             Durability::Immediate
         } else {
             Durability::None
         };
-        let applied = self.commit_if(durability, true, |t| {
-            let mut changed = false;
-            if first {
-                t.transfers.insert(pin.as_slice(), ()).map_err(db)?;
-                changed = true;
+        self.commit_if(durability, true, |t| {
+            let changed = Self::join_state(t, chunk)?;
+            if !(chunk.last && whole) {
+                return Ok((false, changed));
             }
-            changed |= Self::join_state(t, chunk)?;
-            if !chunk.last {
-                return Ok(((false, Vec::new()), changed));
-            }
-            if suspect {
-                t.transfers.remove(pin.as_slice()).map_err(db)?;
-                return Ok(((false, vec![pin.clone()]), true));
-            }
-            let ahead = self.move_to_pin(t, &chunk.pin)?;
-            // Nothing more is to be learnt from the transfers we have now passed.
-            let held = read_frontier(t)?;
-            let mut done = Vec::new();
-            for row in t.transfers.iter().map_err(db)? {
-                let key = row.map_err(db)?.0.value().to_vec();
-                if covers(&held, &dec::<StatePin>(&key)?.frontier) {
-                    done.push(key);
-                }
-            }
-            for key in &done {
-                t.transfers.remove(key.as_slice()).map_err(db)?;
-            }
-            Ok(((ahead, done), true))
-        });
-        let mut transfers = self.transfers.lock().unwrap();
-        match applied {
-            Ok((ahead, forgotten)) => {
-                transfers.recorded.insert(pin);
-                for key in forgotten {
-                    transfers.recorded.remove(&key);
-                    transfers.suspect.remove(&key);
-                }
-                Ok(ahead)
-            }
-            Err(e) => {
-                transfers.suspect.insert(pin);
-                Err(e)
-            }
-        }
+            Ok((self.move_to_pin(t, &chunk.pin)?, true))
+        })
     }
 
     /// Join the objects and versions of `chunk`; whether anything changed.

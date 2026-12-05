@@ -15,14 +15,20 @@
 //! A peer that needs state needs it from one member, and nothing says who else is
 //! sending: the members take turns by id, each waiting [`Syncer::set_state_turn`]
 //! per member before it that could serve, and stop once the peer's hellos cover
-//! what they are sending. A loss on the way ends a transfer, since the peer cannot
-//! tell that a chunk is missing: it starts over after the peer's next hello.
+//! what they are sending. A sender drops its transfer once it knows of a loss and starts
+//! over after the peer's next hello, but it can learn too late, and one on release 1.18.5
+//! carries on. A chunk does not say what came before it, so the receiver judges by the
+//! connection ([`Transport::recv_on_connection`]): the transfer whose chunk is the first
+//! taken from a peer, or the first over a new connection to it, may be missing some, from
+//! its start for all the receiver knows, unless its opening ([`StateChunk::opening`])
+//! follows on that connection. Its last chunk is refused, once: the sender then sends the
+//! state again, and over the same connection that is taken.
 
 use crate::clock::Clock;
 use crate::fs::{CatchUp, LocalFs};
 use crate::members::MemberId;
 use crate::net::{NodeId, Transport};
-use crate::oplog::{Entry, Frontier, StatePin, covers};
+use crate::oplog::{Entry, Frontier, StateChunk, StatePin, covers};
 use crate::ops::{Ino, Nanos};
 use crate::protocol::Message;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -53,6 +59,14 @@ struct Transfer {
     pin: StatePin,
     /// The last object sent; the next chunk starts after it.
     after: Option<Ino>,
+}
+
+/// What has been taken of the state a peer is sending.
+struct Intake {
+    /// The connection the last chunk came over.
+    connection: u64,
+    /// The pin of a transfer that may be missing a chunk here.
+    doubted: Option<StatePin>,
 }
 
 /// Entries sent to a peer and not yet confirmed.
@@ -95,6 +109,8 @@ struct Peer {
     transfer: Option<Transfer>,
     /// Since when the peer has needed state from us.
     needs_state_since: Option<Nanos>,
+    /// The state the peer has been sending us, if any.
+    intake: Option<Intake>,
 }
 
 pub struct Syncer {
@@ -170,8 +186,42 @@ impl Syncer {
         any
     }
 
-    /// Handle a log-exchange message from `from`; ignored unless `from` is a peer.
-    pub fn handle(&mut self, from: NodeId, msg: Message) {
+    /// Join a chunk of `from`'s state that came over `connection`; whether this moved us
+    /// forward.
+    fn take_chunk(&mut self, from: NodeId, connection: u64, chunk: &StateChunk) -> bool {
+        let peer = self.peers.get_mut(&from).expect("known peer");
+        if peer
+            .intake
+            .as_ref()
+            .is_some_and(|i| i.connection != connection)
+        {
+            peer.intake = None;
+        }
+        // With nothing taken over this connection yet, chunks before this one may be lost.
+        let intake = peer.intake.get_or_insert_with(|| Intake {
+            connection,
+            doubted: Some(chunk.pin.clone()),
+        });
+        // A transfer opened over this connection has all that follows on it.
+        if chunk.opens() {
+            intake.doubted = None;
+        }
+        let whole = intake.doubted.as_ref() != Some(&chunk.pin);
+        if chunk.last && !whole {
+            intake.doubted = None;
+        }
+        self.fs.apply_state_chunk(chunk, whole).unwrap_or_else(|e| {
+            eprintln!("startfs: cannot apply state from node {}: {e}", from.0);
+            if !chunk.last {
+                intake.doubted = Some(chunk.pin.clone());
+            }
+            false
+        })
+    }
+
+    /// Handle a log-exchange message from `from` that came over `connection`
+    /// ([`Transport::recv_on_connection`]); ignored unless `from` is a peer.
+    pub fn handle(&mut self, from: NodeId, connection: u64, msg: Message) {
         if !self.peers.contains_key(&from) {
             return;
         }
@@ -233,10 +283,7 @@ impl Syncer {
                 }
             }
             Message::StateChunk(chunk) => {
-                let moved = self.fs.apply_state_chunk(&chunk).unwrap_or_else(|e| {
-                    eprintln!("startfs: cannot apply state from node {}: {e}", from.0);
-                    false
-                });
+                let moved = self.take_chunk(from, connection, &chunk);
                 // Only the last chunk moves our frontier; until then there is
                 // nothing new to tell the peer.
                 if chunk.last {
@@ -492,6 +539,7 @@ impl Syncer {
                     let Ok(pin) = self.fs.state_start() else {
                         continue;
                     };
+                    self.send(id, &Message::StateChunk(StateChunk::opening(pin.clone())));
                     let p = self.peers.get_mut(&id).expect("known peer");
                     p.transfer = Some(Transfer { pin, after: None });
                     self.send_state_chunk(id);

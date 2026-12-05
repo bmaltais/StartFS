@@ -144,6 +144,25 @@ pub struct StateChunk {
     pub last: bool,
 }
 
+impl StateChunk {
+    /// The chunk of nothing a transfer opens with: no other chunk but the last is empty.
+    /// The receiver that takes it knows it has the transfer from its start. Release 1.18.5
+    /// sends none, and takes one as a chunk that changes nothing.
+    pub fn opening(pin: StatePin) -> Self {
+        Self {
+            pin,
+            objects: Vec::new(),
+            versions: Vec::new(),
+            last: false,
+        }
+    }
+
+    /// Whether this is the [`opening`](Self::opening) of a transfer.
+    pub fn opens(&self) -> bool {
+        !self.last && self.objects.is_empty() && self.versions.is_empty()
+    }
+}
+
 /// How much of each node's log a peer holds: next expected seq per origin.
 pub type Frontier = BTreeMap<MemberId, u64>;
 

@@ -471,7 +471,7 @@ impl Daemon {
             if handled >= DRAIN_MIN && drain_started.elapsed() >= drain_budget {
                 break;
             }
-            let Some((from, raw)) = transport.recv() else {
+            let Some((from, connection, raw)) = transport.recv_on_connection() else {
                 *self.caught_up.lock().unwrap() = self.clock.now();
                 break;
             };
@@ -498,9 +498,10 @@ impl Daemon {
                 }
                 Ok(msg) => {
                     if let Some(held) = entries.remove(&from) {
-                        self.handle_peer_message(&*transport, from, Message::Entries(held));
+                        let held = Message::Entries(held);
+                        self.handle_peer_message(&*transport, from, connection, held);
                     }
-                    self.handle_peer_message(&*transport, from, msg);
+                    self.handle_peer_message(&*transport, from, connection, msg);
                 }
                 Err(e) => {
                     eprintln!("startfs: dropped a message from node {}: {e}", from.0);

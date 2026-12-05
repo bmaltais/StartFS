@@ -439,13 +439,13 @@ impl Transport for CountingTransport {
         self.inner.send(to, msg);
     }
 
-    fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
-        let (from, msg) = self.inner.recv()?;
+    fn recv_on_connection(&self) -> Option<(NodeId, u64, Vec<u8>)> {
+        let (from, connection, msg) = self.inner.recv_on_connection()?;
         if self.activity.enabled() {
             self.activity
                 .received(from, Message::category(&msg), msg.len());
         }
-        Some((from, msg))
+        Some((from, connection, msg))
     }
 
     fn local(&self) -> NodeId {

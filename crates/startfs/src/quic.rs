@@ -11,7 +11,8 @@
 //! "ok" or the reason it refuses). After that, metadata messages go over one
 //! long-lived unidirectional stream, which keeps them in order, while every
 //! message that carries chunk bytes gets a unidirectional stream of its own at
-//! lower priority, so bulk transfers never hold up the metadata exchange.
+//! lower priority, so bulk transfers never hold up the metadata exchange. Each connection a
+//! peer dials gets a number, handed to the daemon with what arrives over it.
 //! Each message is a 4-byte big-endian length followed by its bytes.
 
 use crate::error::Error;
@@ -113,6 +114,9 @@ struct Shared {
     waker: OnceLock<Arc<Waker>>,
     /// Connections this node has opened to peers, successful or not.
     connects: AtomicU64,
+    /// Connections peers have dialed to this node: each is numbered with the count so far
+    /// (from 1), and what arrives over it carries that number.
+    accepted: AtomicU64,
     /// Messages and bytes queued for each peer: metadata (`false`) until written to the
     /// connection, chunk messages (`true`) until the peer has them.
     outgoing: Mutex<HashMap<(NodeId, bool), (usize, u64)>>,
@@ -174,12 +178,13 @@ impl Shared {
     /// Hand the daemon a message as if `from` had sent it over a working connection.
     fn deliver(&self, from: NodeId, body: Vec<u8>) {
         let slot = self.inbox.admit((from, false), body.len());
-        self.queue(slot, body);
+        // No connection of the peer's: 0 numbers none.
+        self.queue(slot, 0, body);
     }
 
-    fn queue(&self, slot: Slot, body: Vec<u8>) {
+    fn queue(&self, slot: Slot, connection: u64, body: Vec<u8>) {
         let background = Message::is_background(&body);
-        slot.fill(body);
+        slot.fill(connection, body);
         if !background {
             self.wake();
         }
@@ -296,6 +301,7 @@ impl QuicTransport {
             inbox: Arc::default(),
             waker: OnceLock::new(),
             connects: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
             outgoing: Mutex::new(HashMap::new()),
             losses: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
@@ -403,7 +409,7 @@ impl Transport for QuicTransport {
         outbox.ready.notify_one();
     }
 
-    fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
+    fn recv_on_connection(&self) -> Option<(NodeId, u64, Vec<u8>)> {
         self.shared.inbox.pop()
     }
 
@@ -556,8 +562,12 @@ async fn serve_connection(shared: Arc<Shared>, incoming: quinn::Incoming) {
             link.close(CLOSE_SUPERSEDED.into(), b"peer restarted");
         }
     }
+    // Metadata goes over one stream of a connection, so it keeps its order and has no gap
+    // for as long as the number is the same.
+    let number = shared.accepted.fetch_add(1, Ordering::Relaxed) + 1;
     while let Ok(stream) = conn.accept_uni().await {
-        tokio::spawn(read_messages(shared.clone(), conn.clone(), peer, stream));
+        let reading = read_messages(shared.clone(), conn.clone(), peer, number, stream);
+        tokio::spawn(reading);
     }
 }
 
@@ -643,6 +653,7 @@ async fn read_messages(
     shared: Arc<Shared>,
     conn: quinn::Connection,
     from: NodeId,
+    number: u64,
     mut stream: quinn::RecvStream,
 ) {
     loop {
@@ -675,7 +686,7 @@ async fn read_messages(
             at += n;
             slot.moved();
         }
-        shared.queue(slot, body);
+        shared.queue(slot, number, body);
         shared.heard.lock().unwrap().insert(from, Instant::now());
     }
 }
