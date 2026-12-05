@@ -18,7 +18,8 @@ use crate::error::Error;
 use crate::identity::{Whois, check_allowed};
 pub use crate::queue::{
     INBOX_BYTES, INBOX_MESSAGES, INBOX_PEER_BULK_BYTES, INBOX_PEER_BULK_MESSAGES, INBOX_PEER_BYTES,
-    INBOX_PEER_MESSAGES,
+    INBOX_PEER_MESSAGES, OUTBOX_BULK_BYTES, OUTBOX_BULK_MESSAGES, OUTBOX_BYTES, OUTBOX_MESSAGES,
+    OUTBOX_SMALL,
 };
 use crate::queue::{Inbox as Queued, Slot};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -28,12 +29,12 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use startfs_core::net::{Inbox, NodeId, Transport};
 use startfs_core::protocol::{Message, NOTICE_BYTE, PROTOCOL_VERSION};
 use startfs_core::wake::Waker;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::Notify;
 
 /// Largest single message accepted or sent (full-state transfers are the big ones).
 pub const MAX_MESSAGE: usize = 256 << 20;
@@ -112,8 +113,9 @@ struct Shared {
     waker: OnceLock<Arc<Waker>>,
     /// Connections this node has opened to peers, successful or not.
     connects: AtomicU64,
-    /// Chunk bytes queued or in flight to each peer.
-    backlog: Mutex<HashMap<NodeId, u64>>,
+    /// Messages and bytes queued for each peer: metadata (`false`) until written to the
+    /// connection, chunk messages (`true`) until the peer has them.
+    outgoing: Mutex<HashMap<(NodeId, bool), (usize, u64)>>,
     /// How many times messages to each peer were dropped or may have been lost.
     losses: Mutex<HashMap<NodeId, u64>>,
     /// When a frame from each peer last arrived, handled by the daemon or not.
@@ -126,23 +128,33 @@ struct Shared {
 /// peer that dials again from one that restarted.
 type Instance = [u8; 8];
 
-/// A message queued for a peer, with its claim on the backlog when it carries chunk bytes.
-type Outgoing = (Vec<u8>, Option<Held>);
+/// A message queued for a peer, with its claim on what may be queued for it.
+type Outgoing = (Vec<u8>, Held);
 
-/// Counts a chunk message against a peer's backlog until it is dropped.
+/// What one peer's sender task has yet to send.
+#[derive(Default)]
+struct Outbox {
+    queue: Mutex<VecDeque<Outgoing>>,
+    ready: Notify,
+}
+
+/// Counts a message against what is queued for a peer until it is dropped.
 struct Held {
     shared: Arc<Shared>,
-    to: NodeId,
+    key: (NodeId, bool),
     bytes: u64,
 }
 
 impl Held {
-    fn new(shared: &Arc<Shared>, to: NodeId, bytes: usize) -> Self {
+    fn new(shared: &Arc<Shared>, key: (NodeId, bool), bytes: usize) -> Self {
         let bytes = bytes as u64;
-        *shared.backlog.lock().unwrap().entry(to).or_default() += bytes;
+        let mut outgoing = shared.outgoing.lock().unwrap();
+        let (messages, total) = outgoing.entry(key).or_default();
+        *messages += 1;
+        *total += bytes;
         Self {
             shared: shared.clone(),
-            to,
+            key,
             bytes,
         }
     }
@@ -150,9 +162,10 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut backlog = self.shared.backlog.lock().unwrap();
-        if let Some(n) = backlog.get_mut(&self.to) {
-            *n = n.saturating_sub(self.bytes);
+        let mut outgoing = self.shared.outgoing.lock().unwrap();
+        if let Some((messages, total)) = outgoing.get_mut(&self.key) {
+            *messages = messages.saturating_sub(1);
+            *total = total.saturating_sub(self.bytes);
         }
     }
 }
@@ -170,6 +183,26 @@ impl Shared {
         if !background {
             self.wake();
         }
+    }
+
+    /// Messages and bytes queued for a peer, in one of the two kinds.
+    fn outgoing(&self, to: NodeId, bulk: bool) -> (usize, u64) {
+        let outgoing = self.outgoing.lock().unwrap();
+        outgoing.get(&(to, bulk)).copied().unwrap_or_default()
+    }
+
+    /// Whether a message of `len` bytes would take what is queued for `to` past its bounds.
+    /// One is always taken when nothing is queued, however long it is.
+    fn full(&self, to: NodeId, bulk: bool, len: usize) -> bool {
+        let (messages, bytes) = self.outgoing(to, bulk);
+        let (most, most_bytes) = if bulk {
+            (OUTBOX_BULK_MESSAGES, OUTBOX_BULK_BYTES)
+        } else {
+            (OUTBOX_MESSAGES, OUTBOX_BYTES)
+        };
+        let over_bytes =
+            bytes > 0 && bytes + len as u64 > most_bytes as u64 && (bulk || len > OUTBOX_SMALL);
+        messages >= most || over_bytes
     }
 
     /// Cut the daemon's idle wait short: a message is waiting for it.
@@ -203,7 +236,7 @@ impl Shared {
 pub struct QuicTransport {
     shared: Arc<Shared>,
     local_addr: SocketAddr,
-    senders: Mutex<HashMap<NodeId, UnboundedSender<Outgoing>>>,
+    senders: Mutex<HashMap<NodeId, Arc<Outbox>>>,
     endpoint: quinn::Endpoint,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -263,7 +296,7 @@ impl QuicTransport {
             inbox: Arc::default(),
             waker: OnceLock::new(),
             connects: AtomicU64::new(0),
-            backlog: Mutex::new(HashMap::new()),
+            outgoing: Mutex::new(HashMap::new()),
             losses: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
             notice: Mutex::new(None),
@@ -321,27 +354,48 @@ impl Drop for QuicTransport {
 
 impl Transport for QuicTransport {
     fn send(&self, to: NodeId, msg: Vec<u8>) {
-        let mut senders = self.senders.lock().unwrap();
-        if senders.get(&to).is_none_or(|s| s.is_closed()) {
-            let Some(addr) = self.shared.addrs.lock().unwrap().get(&to).copied() else {
-                return;
-            };
-            let (tx, rx) = unbounded_channel();
-            self.runtime().spawn(peer_sender(
-                self.shared.clone(),
-                self.endpoint.clone(),
-                to,
-                addr,
-                rx,
-            ));
-            senders.insert(to, tx);
+        let outbox = {
+            let mut senders = self.senders.lock().unwrap();
+            match senders.get(&to) {
+                Some(outbox) => outbox.clone(),
+                None => {
+                    let Some(addr) = self.shared.addrs.lock().unwrap().get(&to).copied() else {
+                        return;
+                    };
+                    let outbox = Arc::<Outbox>::default();
+                    self.runtime().spawn(peer_sender(
+                        self.shared.clone(),
+                        self.endpoint.clone(),
+                        to,
+                        addr,
+                        outbox.clone(),
+                    ));
+                    senders.insert(to, outbox.clone());
+                    outbox
+                }
+            }
+        };
+        let bulk = Message::is_bulk(&msg);
+        let kind = Message::superseded_kind(&msg);
+        let mut queue = outbox.queue.lock().unwrap();
+        if let Some(kind) = kind {
+            // At most one of each kind waits, so these need no other bound.
+            let held = Held::new(&self.shared, (to, bulk), msg.len());
+            let queued = queue
+                .iter_mut()
+                .find(|(m, _)| Message::superseded_kind(m) == Some(kind));
+            match queued {
+                Some(older) => *older = (msg, held),
+                None => queue.push_back((msg, held)),
+            }
+        } else if self.shared.full(to, bulk, msg.len()) {
+            self.shared.lost(to);
+            return;
+        } else {
+            let held = Held::new(&self.shared, (to, bulk), msg.len());
+            queue.push_back((msg, held));
         }
-        let held = Message::is_bulk(&msg).then(|| Held::new(&self.shared, to, msg.len()));
-        #[allow(
-            clippy::let_underscore_must_use,
-            reason = "best-effort send to a peer that may be gone"
-        )]
-        let _ = senders[&to].send((msg, held));
+        outbox.ready.notify_one();
     }
 
     fn recv(&self) -> Option<(NodeId, Vec<u8>)> {
@@ -359,13 +413,11 @@ impl Transport for QuicTransport {
     }
 
     fn backlog(&self, to: NodeId) -> u64 {
-        self.shared
-            .backlog
-            .lock()
-            .unwrap()
-            .get(&to)
-            .copied()
-            .unwrap_or(0)
+        self.shared.outgoing(to, true).1
+    }
+
+    fn queued(&self, to: NodeId) -> u64 {
+        self.shared.outgoing(to, false).1
     }
 
     fn inbox(&self) -> Option<Inbox> {
@@ -562,12 +614,13 @@ async fn room(
     shared: &Shared,
     conn: &quinn::Connection,
     from: NodeId,
-    bulk: bool,
+    head: &[u8],
     len: usize,
 ) -> Option<Slot> {
+    let key = (from, Message::is_bulk(head));
     loop {
         shared.heard.lock().unwrap().insert(from, Instant::now());
-        if let Some(slot) = shared.inbox.try_admit((from, bulk), len) {
+        if let Some(slot) = shared.inbox.try_admit(key, head, len) {
             return Some(slot);
         }
         if conn.close_reason().is_some() {
@@ -600,7 +653,7 @@ async fn read_messages(
         if stream.read_exact(head).await.is_err() {
             return;
         }
-        let Some(slot) = room(&shared, &conn, from, Message::is_bulk(head), len).await else {
+        let Some(slot) = room(&shared, &conn, from, head, len).await else {
             return;
         };
         let mut body = head.to_vec();
@@ -679,11 +732,16 @@ async fn peer_sender(
     endpoint: quinn::Endpoint,
     peer: NodeId,
     addr: SocketAddr,
-    mut queue: tokio::sync::mpsc::UnboundedReceiver<Outgoing>,
+    outbox: Arc<Outbox>,
 ) {
     let mut link: Option<Link> = None;
     let mut failed_at: Option<Instant> = None;
-    while let Some((msg, held)) = queue.recv().await {
+    loop {
+        let next = outbox.queue.lock().unwrap().pop_front();
+        let Some((msg, held)) = next else {
+            outbox.ready.notified().await;
+            continue;
+        };
         if msg.len() > MAX_MESSAGE {
             shared.fail(peer, Error::MessageTooLarge(msg.len()));
             shared.lost(peer);

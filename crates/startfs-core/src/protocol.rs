@@ -215,6 +215,24 @@ impl Message {
             && matches!(raw.get(1), Some(3 | 10 | 11 | 12 | 16 | 18 | 19 | 20 | 21))
     }
 
+    /// For a message that says all an earlier one of its kind from the same sender said,
+    /// that kind, so a queue keeps only the newest. Each carries the sender's whole current
+    /// value, and the receiver merges it by revision or replaces what it had: a frontier
+    /// only grows (`Hello`); members, tokens, key wraps and marks are whole tables whose
+    /// entries are never taken out (`Members`, `Tokens`, `KeyWraps`, `Marks`); the
+    /// settings win by revision (`Copies`, `KeepVersions`, `DirCopies`); and the receiver
+    /// keeps only the latest `Health`, `Upgrade` and upgrade notice.
+    pub fn superseded_kind(raw: &[u8]) -> Option<u8> {
+        if raw.first() == Some(&NOTICE_BYTE) {
+            return Some(NOTICE_BYTE);
+        }
+        // The variant index again; see `is_bulk`: `Hello`, `Members`, `Tokens`, `Health`,
+        // `Copies`, `Upgrade`, `KeepVersions`, `KeyWraps`, `DirCopies` and `Marks`.
+        raw.get(1)
+            .copied()
+            .filter(|kind| matches!(kind, 0 | 3 | 10 | 11 | 12 | 16 | 18 | 19 | 20 | 21))
+    }
+
     /// What an encoded message is for, as the activity view groups traffic.
     pub fn category(raw: &[u8]) -> Category {
         // The variant index again; see `is_bulk`.
@@ -585,6 +603,14 @@ mod tests {
             let (category, background, bulk) = expected(m);
             assert_eq!(Message::category(&raw), category, "category of {m:?}");
             assert_eq!(Message::is_background(&raw), background, "background {m:?}");
+            // The periodic gossip, hellos and the upgrade notice: all else is one-off.
+            let newest_only =
+                background || matches!(m, Message::Hello(_) | Message::UpgradeNotice(_));
+            assert_eq!(
+                Message::superseded_kind(&raw).is_some(),
+                newest_only,
+                "superseded {m:?}"
+            );
             assert_eq!(Message::is_bulk(&raw), bulk, "bulk {m:?}");
             if !matches!(m, Message::UpgradeNotice(_)) {
                 seen.push(raw[1]);

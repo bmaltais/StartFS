@@ -1,6 +1,7 @@
 //! The bounded queues between the daemon and its peers.
 
 use startfs_core::net::NodeId;
+use startfs_core::protocol::Message;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +16,16 @@ pub const INBOX_PEER_BULK_BYTES: usize = 16 << 20;
 /// past these, so no peer is kept out by what the others sent.
 pub const INBOX_MESSAGES: usize = 16384;
 pub const INBOX_BYTES: usize = 64 << 20;
+/// The most metadata messages, and bytes of them, queued for one peer. What would go past
+/// is dropped and counted as lost, and the sender of it sends again.
+pub const OUTBOX_MESSAGES: usize = 16384;
+pub const OUTBOX_BYTES: usize = 16 << 20;
+/// The same for chunk messages queued or on their way to one peer.
+pub const OUTBOX_BULK_MESSAGES: usize = 4096;
+pub const OUTBOX_BULK_BYTES: usize = 64 << 20;
+/// A metadata message up to this long is not dropped for the bytes queued, only for the
+/// count: acknowledgements, which let the peer move on, are this small.
+pub const OUTBOX_SMALL: usize = 256;
 /// A lane with streams half read and nothing the daemon can take admits one more after this
 /// long: the half-read ones may be waiting for flow-control credit that the held-back ones
 /// hold, and then nothing else would ever move.
@@ -70,8 +81,9 @@ pub(crate) struct Slot {
 }
 
 impl Inbox {
-    /// Room for a message of `len` bytes in `key`'s lane, if there is any.
-    pub(crate) fn try_admit(self: &Arc<Self>, key: Key, len: usize) -> Option<Slot> {
+    /// Room for a message of `len` bytes starting with `head` in `key`'s lane, if there is
+    /// any. One that supersedes a queued message always has room: it takes that one's place.
+    pub(crate) fn try_admit(self: &Arc<Self>, key: Key, head: &[u8], len: usize) -> Option<Slot> {
         let mut s = self.state.lock().unwrap();
         let (held, held_bytes) = (s.held, s.held_bytes);
         let lane = s.lanes.entry(key).or_insert_with(Lane::new);
@@ -86,7 +98,9 @@ impl Inbox {
             && held_bytes + len <= INBOX_BYTES;
         let unblock =
             lane.queue.is_empty() && (lane.held == 0 || lane.admitted_at.elapsed() >= STALL_ADMIT);
-        if !within && !unblock {
+        let replaces = Message::superseded_kind(head)
+            .is_some_and(|kind| position(&lane.queue, kind).is_some());
+        if !within && !unblock && !replaces {
             return None;
         }
         lane.held += 1;
@@ -148,19 +162,37 @@ impl Inbox {
     }
 }
 
+/// Where the message of a superseded `kind` waits in `queue`.
+fn position(queue: &VecDeque<Vec<u8>>, kind: u8) -> Option<usize> {
+    queue
+        .iter()
+        .position(|m| Message::superseded_kind(m) == Some(kind))
+}
+
 impl Slot {
     /// Queue the message this room was held for; `body` is as long as was asked for.
     pub(crate) fn fill(mut self, body: Vec<u8>) {
         debug_assert_eq!(body.len(), self.len);
         let mut s = self.inbox.state.lock().unwrap();
+        self.filled = true;
+        let s = &mut *s;
+        let lane = s.lanes.get_mut(&self.key).expect("admitted");
+        let old = Message::superseded_kind(&body).and_then(|k| position(&lane.queue, k));
         s.queued += 1;
         s.queued_bytes += body.len() as u64;
-        s.lanes
-            .get_mut(&self.key)
-            .expect("admitted")
-            .queue
-            .push_back(body);
-        self.filled = true;
+        let Some(at) = old else {
+            lane.queue.push_back(body);
+            return;
+        };
+        // The newest takes the older one's place in line, so gossip repeated faster than the
+        // daemon takes it still gets its turn.
+        let old = std::mem::replace(&mut lane.queue[at], body).len();
+        lane.held -= 1;
+        lane.held_bytes -= old;
+        s.held -= 1;
+        s.held_bytes -= old;
+        s.queued -= 1;
+        s.queued_bytes -= old as u64;
     }
 }
 

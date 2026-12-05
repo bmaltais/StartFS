@@ -6,7 +6,10 @@
 )]
 
 use startfs::identity::{PeerIdentity, StaticWhois};
-use startfs::quic::{INBOX_PEER_BULK_BYTES, INBOX_PEER_BYTES, INBOX_PEER_MESSAGES, QuicTransport};
+use startfs::quic::{
+    INBOX_PEER_BULK_BYTES, INBOX_PEER_BYTES, INBOX_PEER_MESSAGES, OUTBOX_BULK_BYTES, OUTBOX_BYTES,
+    QuicTransport,
+};
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::protocol::{Message, PROTOCOL_VERSION, UpgradeNotice};
 use std::net::{IpAddr, SocketAddr};
@@ -328,6 +331,70 @@ fn a_peer_that_floods_does_not_keep_another_out_of_the_inbox() {
 
     let soon = (0..3).any(|_| b.recv().is_some_and(|(from, _)| from == c.local()));
     assert!(soon, "the quiet peer waited behind the flooding one");
+}
+
+const STATE_CHUNK: u8 = 2;
+const HEALTH: u8 = 11;
+
+#[test]
+fn only_the_newest_gossip_of_a_kind_waits_for_a_slow_receiver() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    a.send(b_at_a, raw(CHUNK_ACK, 40, 0));
+    for n in 0..500 {
+        a.send(b_at_a, raw(HEALTH, 4096, n));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+
+    assert_eq!(b.inbox().unwrap().messages, 2);
+    let got: Vec<(u8, u32)> = std::iter::from_fn(|| b.recv())
+        .map(|(_, m)| (m[1], number(&m)))
+        .collect();
+    assert_eq!(got, [(CHUNK_ACK, 0), (HEALTH, 499)]);
+}
+
+#[test]
+fn what_a_node_queues_for_a_peer_that_takes_nothing_is_bounded() {
+    let whois = tailnet();
+    let a = node(1, &whois, &[]);
+    let b = node(2, &whois, &[]);
+    let b_at_a = a.resolve(&b.local_addr().to_string()).unwrap();
+    let (each, count) = (1 << 20, 100);
+    for n in 0..count {
+        a.send(b_at_a, raw(STATE_CHUNK, each, n));
+        a.send(b_at_a, raw(CHUNK_PUSH, each, n));
+        a.send(b_at_a, raw(HEALTH, 4096, n));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+
+    let queued = a.queued(b_at_a);
+    // The one gossip message of its kind is kept whatever else is queued.
+    assert!(
+        queued <= (OUTBOX_BYTES + 4096) as u64,
+        "{queued} bytes queued"
+    );
+    let chunks = a.backlog(b_at_a);
+    assert!(
+        chunks <= OUTBOX_BULK_BYTES as u64,
+        "{chunks} chunk bytes queued"
+    );
+    assert!(a.losses(b_at_a) > 0, "what was dropped is reported as lost");
+
+    // Once it takes them, what was kept arrives in order, the newest gossip among it.
+    let mut states = Vec::new();
+    let mut health = None;
+    while let Some((_, m)) = recv_within(&b, Duration::from_secs(3)) {
+        match m[1] {
+            STATE_CHUNK => states.push(number(&m)),
+            HEALTH => health = Some(number(&m)),
+            _ => {}
+        }
+    }
+    assert!(states.is_sorted() && !states.is_empty(), "{states:?}");
+    assert_eq!(health, Some(count - 1));
 }
 
 // ---- the real whois client, against a stand-in for tailscaled's local API ----
