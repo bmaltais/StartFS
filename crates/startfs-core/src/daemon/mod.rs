@@ -166,6 +166,8 @@ pub struct Daemon {
     behind: Mutex<HashSet<MemberId>>,
     /// When the last tick began.
     last_tick: Mutex<Option<Nanos>>,
+    /// When a tick last took everything that had arrived off the transport.
+    caught_up: Mutex<Nanos>,
     /// Storage figures peers sent in answer to the query in flight.
     stats_replies: Mutex<HashMap<NodeId, NodeStats>>,
     last_gc: Mutex<Option<Nanos>>,
@@ -330,6 +332,7 @@ impl Daemon {
                 last_gossip: Mutex::new(None),
                 behind: Mutex::new(HashSet::new()),
                 last_tick: Mutex::new(None),
+                caught_up: Mutex::new(0),
                 stats_replies: Mutex::new(HashMap::new()),
                 last_gc: Mutex::new(None),
                 gc: Mutex::new(GcProgress::default()),
@@ -456,6 +459,7 @@ impl Daemon {
                 break;
             }
             let Some((from, raw)) = transport.recv() else {
+                *self.caught_up.lock().unwrap() = self.clock.now();
                 break;
             };
             busy = true;
@@ -819,6 +823,7 @@ impl Daemon {
             sleeping: &sleeping,
             kept: &kept,
             heard: &heard,
+            caught_up: *self.caught_up.lock().unwrap(),
             offer,
             repair_rate: self.config.repair_bytes_per_sec,
             hold: if self.fs.staging_pressed() {

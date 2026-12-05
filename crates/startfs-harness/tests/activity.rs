@@ -103,7 +103,8 @@ fn a_member_that_is_down_has_a_row_with_its_timeouts_and_the_queue_behind_it() {
     assert!(traffic.timed_out > 0, "{traffic:?}");
     assert!(traffic.retried > 0);
     assert_eq!(traffic.received.chunk.messages, 0);
-    assert!(peer.in_flight > 0);
+    // Once it counts as down it is asked nothing, so nothing is in flight to it.
+    assert_eq!(peer.in_flight, 0);
     assert!(report.queue.chunks > 0);
     assert!(report.queue.oldest_secs.unwrap() >= 5);
     // The healthy peer answered everything it was asked.

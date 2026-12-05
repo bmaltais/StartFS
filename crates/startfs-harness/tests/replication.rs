@@ -4,6 +4,7 @@
 use startfs_core::control::Shortfall;
 use startfs_core::net::{NodeId, Transport};
 use startfs_core::ops::*;
+use startfs_core::protocol::Message;
 use startfs_core::replication::{BACKLOG_LIMIT, RETRY};
 use startfs_core::sync::HELLO_INTERVAL;
 use startfs_harness::{Cluster, noise};
@@ -353,4 +354,72 @@ fn a_slow_link_holds_no_more_chunk_bytes_than_the_backlog_limit() {
     // The limit slows the push; it does not stop it.
     c.elapse(Duration::from_secs(600));
     assert_eq!(c.control(2).status().unwrap().staging.chunks, 0);
+}
+
+/// The pushes node `from` sent to node `to` since `since` messages had gone out.
+fn pushes_between(c: &Cluster, from: u32, to: u32, since: usize) -> usize {
+    c.network().traffic()[since..]
+        .iter()
+        .filter(|(by, at, raw)| {
+            (*by, *at) == (NodeId(from), NodeId(to))
+                && matches!(Message::decode(raw), Ok(Message::ChunkPush(..)))
+        })
+        .count()
+}
+
+#[test]
+fn a_member_that_is_down_is_asked_nothing_until_it_is_back() {
+    let c = Cluster::with_filesystem(2, 3, "");
+    // Node 2 stops saying anything, long enough to count as down.
+    for _ in 0..4 {
+        c.advance(Duration::from_secs(10));
+        c.tick_except(2);
+    }
+    let since = c.network().traffic().len();
+    for i in 0..20u64 {
+        let fs = c.fs(0);
+        let f = fs.create(ROOT_INO, &format!("f{i}"), 0o644).unwrap();
+        fs.write(f.ino, 0, &noise(8 * 1024, i + 1)).unwrap();
+    }
+    for _ in 0..8 {
+        c.advance(Duration::from_secs(10));
+        c.tick_except(2);
+    }
+    assert_eq!(pushes_between(&c, 0, 2, since), 0);
+
+    for _ in 0..6 {
+        c.advance(Duration::from_secs(10));
+        c.sync();
+    }
+    let s = c.control(0).status().unwrap();
+    assert!(s.unreplicated.is_empty(), "{:?}", s.unreplicated);
+}
+
+#[test]
+fn an_ask_is_not_repeated_while_its_answer_may_be_waiting_unhandled() {
+    let c = Cluster::with_filesystem(2, 2, "");
+    let fs = c.fs(0);
+    let f = fs.create(ROOT_INO, "f", 0o644).unwrap();
+    fs.write(f.ino, 0, &noise(8 * 1024, 1)).unwrap();
+    let since = c.network().traffic().len();
+    for _ in 0..4 {
+        c.advance(Duration::from_secs(1));
+        c.tick_one(0);
+        if pushes_between(&c, 0, 1, since) > 0 {
+            break;
+        }
+    }
+    assert_eq!(pushes_between(&c, 0, 1, since), 1);
+
+    // More waits for node 0 than a few rounds can take, and the answer is behind it all.
+    for _ in 0..20_000 {
+        c.transport(1)
+            .send(NodeId(0), Message::Tokens(vec![]).encode());
+    }
+    c.tick_one(1);
+    for _ in 0..3 {
+        c.advance(Duration::from_secs(6));
+        c.tick_one(0);
+    }
+    assert_eq!(pushes_between(&c, 0, 1, since), 1);
 }
