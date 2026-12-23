@@ -572,7 +572,8 @@ Limits found while validating v1 (details and numbers in `docs/validation.md`):
 - **Advisory locks are local only.** `fcntl`/`flock` locks work between processes on the same
   machine but are not coordinated between nodes: two machines can both "hold" a lock on the
   same file. Do not rely on them to guard shared files across nodes.
-- Not verified: real multi-machine use, a real tailnet, macOS.
+- Real machines on a real tailnet: in daily use on the author's own cluster (up to nine members across home
+  and cloud sites, since November 2026), but not measured in `docs/validation.md`. Not verified: macOS.
 
 Non-goals for v1: Windows, erasure coding, per-user access
 control, ACLs, directory hardlinks, cross-node locks, pinning, browsable snapshots (marks name an
